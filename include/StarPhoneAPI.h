@@ -67,6 +67,9 @@
  *     { "p": "Long text", "size": "l" }                           also on "note": "s", "m", "l", "xl" or 0.7 .. 1.6
  *     { "ring": 0.62, "title": "Survey", "sub": "62 of 100 scanned" }
  *     { "map": [[0.2, 0.3, "You"], [0.7, 0.6, "Outpost"]], "title": "Area", "img": "map.png" }   x, y 0..1
+ *     { "tile": "photo.jpg", "to": "pick:3", "on": true, "sub": "Akila" }   tiles in a row form a masonry grid like
+ *     the Gallery's (each picture at its own shape; arrows move across it); "on" puts a check badge on it, "sub" is a
+ *     caption; without "to" it is a picture only (not selectable)
  *     Page { "canvas": "mem:screen" }: the whole page is your picture (SetImage); no blocks needed. Every key comes
  *     to you as STARPHONE_EVENT_KEY; Back without a used key leaves the app (or sends "back"). Redraw it with
  *     SetImage under the same name: small pictures, and only when something changed, keep the game smooth.
@@ -80,7 +83,8 @@
  *     "lon", "location_id", "sneaking", "weapon_drawn"), refreshed about once a second. Added later in version 1:
  *     "music_title" (the phone's Music app track, "" none), "music_playing" ("1" / "0"), "altitude" (metres, height
  *     on the planet's local map, only with gps; not above sea level: planets have none), "temperature" (degrees
- *     Celsius), "pressure" (atm), "gravity" (g) of the planet the player is on ("" in space).
+ *     Celsius), "pressure" (atm), "gravity" (g) of the planet the player is on ("" in space), "game_ymd" (the in-game
+ *     calendar date, "2330-01-01") and "game_time" ("14:30").
  *   - StoreSet / StoreGet: small saved values (text) per app, for every character or for the current one.
  *   - Sound / Vibrate: only if the player has the phone's sound / vibration on.
  *   - Fetch (STARPHONE_EVENT_FETCH answers, JSON; built only when asked, cached about a second, so ask when you
@@ -90,7 +94,8 @@
  *     "inventory:<BOOK|MISC|WEAP|ARMO|AMMO|ALCH|KEYM>", "book:<form id>" ({ "pages": [...] }, the game's text in its
  *     language with markup removed; books of mods without string files cannot be read).
  *   - Action (STARPHONE_EVENT_ACTION answers; args JSON): "track_quest" { "id", "on" }, "open_app" { "id", "path" },
- *     "open_camera", "message" { "title", "text" }, and sensitive ones the player allows once per app (a dialog
+ *     "open_camera" (the camera comes back to your app after the player takes a photo; the photo is in "photos"),
+ *     "message" { "title", "text" }, and sensitive ones the player allows once per app (a dialog
  *     while your page is shown; Settings > App settings > App permissions to undo): "call_companion" { "id" },
  *     "pay" { "amount" } (+ gives, - takes credits), "give_item" / "take_item" { "id", "count" }. Returns -2 when
  *     not allowed (denied, or it cannot ask now: show your page first).
@@ -115,6 +120,14 @@
  *                              ("text" "" = composition ended; cand = candidate list when the IME gives one)
  *   The controller still comes as STARPHONE_EVENT_KEY. Turn typing off (TextCapture(app, 0)) when the player is done,
  *   e.g. on Escape.
+ *
+ * Home widgets (added later in version 1: SetCard, ConstellationOS 1.1)
+ *   SetCard(app, json) gives your app a card on the home screen, among the widgets the player picks in Settings >
+ *   Home widgets (four at most, above the app tiles of the first home page; Enter on a card opens your app):
+ *     { "title": T, "text": T, "sub": T, "bar": 0..1, "icon": "E8D6" }
+ *   title: small top line (default your app's name), text: the main line, sub: a dim second line, bar: a progress bar
+ *   along the bottom, icon: a Segoe Fluent / MDL2 code point (default your tile icon). Call it again whenever it
+ *   changes (cheap; the screen redraws). NULL, "" or {} takes the card away (and out of the Settings list).
  *
  * Rich text (added later in version 1)
  *   { "rich": T, "size": "m" } is a paragraph with simple markup. Per line: "# " / "## " heading, "- " bullet,
@@ -338,6 +351,9 @@ typedef struct StarPhoneAPI
 	/* Typing with the real keyboard and IME (see "Typing"): on = 1 start, 0 stop. Returns 0, or -1 if your page is not
 	   on screen (start only). STARPHONE_EVENT_CAPTURE says when it really is on or off. */
 	int32_t (*TextCapture)(int32_t app, int32_t on);
+	/* Your home-screen widget card (see "Home widgets"): JSON, NULL / "" removes it. Returns 0, -1 for a bad app,
+	   -2 for JSON that does not parse. */
+	int32_t (*SetCard)(int32_t app, const char* json);
 } StarPhoneAPI;
 
 /* exported by PhoneTest.dll; returns NULL if a_version is newer than the phone */

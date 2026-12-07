@@ -152,13 +152,6 @@ namespace
 		}
 		return s;
 	}
-	std::string MonthKey(std::int64_t a_ms)  // "2026-12"
-	{
-		const auto tm = Local(a_ms);
-		char       buf[16];
-		std::snprintf(buf, sizeof(buf), "%04d-%02d", tm.tm_year + 1900, tm.tm_mon + 1);
-		return buf;
-	}
 	std::string DayKey(std::int64_t a_ms)  // "2026-12-07"
 	{
 		const auto tm = Local(a_ms);
@@ -174,13 +167,6 @@ namespace
 		if (Chinese()) std::snprintf(buf, sizeof(buf), "%d年%d月", y, m);
 		else std::snprintf(buf, sizeof(buf), "%s %d", en[std::clamp(m, 1, 12) - 1], y);
 		return buf;
-	}
-	std::int64_t DayNumber(std::int64_t a_ms)  // local days since the epoch
-	{
-		const auto tm = Local(a_ms);
-		std::tm    t = tm;
-		t.tm_hour = 12, t.tm_min = 0, t.tm_sec = 0;
-		return std::int64_t(_mkgmtime(&t) / 86400);
 	}
 
 	// ---- activities (Day One's activity, Starfield's verbs) ----
@@ -212,6 +198,7 @@ namespace
 		std::int64_t             created = 0, edited = 0;  // real time, ms
 		std::string              body;                     // rich text markup
 		std::string              gameDate;                 // as the phone shows it
+		std::string              gameYmd, gameTime;        // the in-game calendar: "2330-01-01", "14:30" ("" older entries)
 		double                   gameHours = -1;
 		std::string              system, planet, place, locationId;
 		bool                     gps = false;
@@ -255,6 +242,7 @@ namespace
 	json ToJson(const Entry& e)
 	{
 		json j{ { "id", e.id }, { "created", e.created }, { "edited", e.edited }, { "body", e.body }, { "game_date", e.gameDate },
+			{ "game_ymd", e.gameYmd }, { "game_time", e.gameTime },
 			{ "game_hours", e.gameHours }, { "system", e.system }, { "planet", e.planet }, { "place", e.place },
 			{ "location_id", e.locationId }, { "gps", e.gps }, { "altitude", e.altitude }, { "temperature", e.temperature },
 			{ "pressure", e.pressure }, { "gravity", e.gravity }, { "music", e.music }, { "activity", e.activity }, { "quest", e.quest },
@@ -271,6 +259,7 @@ namespace
 		e.edited = j.value("edited", e.created);
 		e.body = s("body");
 		e.gameDate = s("game_date");
+		e.gameYmd = s("game_ymd"), e.gameTime = s("game_time");
 		e.gameHours = j.value("game_hours", -1.0);
 		e.system = s("system"), e.planet = s("planet"), e.place = s("place"), e.locationId = s("location_id");
 		e.gps = j.value("gps", false);
@@ -350,6 +339,7 @@ namespace
 	void Capture(Entry& e)
 	{
 		e.gameDate = Query("date");
+		e.gameYmd = Query("game_ymd"), e.gameTime = Query("game_time");
 		e.gameHours = std::atof(Query("game_hours").c_str());
 		e.system = Query("system"), e.planet = Query("planet"), e.place = Query("place");
 		e.locationId = Query("location_id");
@@ -390,8 +380,9 @@ namespace
 	std::string g_anim;  // next page's slide
 	json        g_photoList = json::array();  // last Fetch "photos"
 	json        g_questList = json::array();  // last Fetch "quests"
-	bool        g_waitShot = false;  // went to the camera from the photo picker: the new photo joins the entry
+	bool        g_waitShot = false;  // went to the camera (photo picker, Ctrl+P): the new photo joins the entry
 	std::string g_newestBefore;      // the newest photo when it went
+	int         g_shotPolls = 0;     // photo list fetches since coming back (gives up after a while)
 
 	// ---- editor ----
 	struct Editor
@@ -427,9 +418,42 @@ namespace
 		return b;
 	}
 
+	// days: the in-game calendar first (the journal lives in 2330), real time for entries from before the phone told it
+	std::string DayOf(const Entry& e) { return e.gameYmd.size() == 10 ? e.gameYmd : DayKey(e.created); }  // "2330-01-01"
+	std::string MonthOf(const Entry& e) { return DayOf(e).substr(0, 7); }
+	std::string Today()
+	{
+		const auto g = Query("game_ymd");
+		return g.size() == 10 ? g : DayKey(NowMs());
+	}
+	std::int64_t DayIndex(const std::string& a_ymd)  // days since 1970 of "YYYY-MM-DD"
+	{
+		std::tm t{};
+		t.tm_year = std::atoi(a_ymd.c_str()) - 1900;
+		t.tm_mon = std::atoi(a_ymd.c_str() + 5) - 1;
+		t.tm_mday = std::atoi(a_ymd.c_str() + 8);
+		t.tm_hour = 12;
+		return std::int64_t(_mkgmtime(&t) / 86400);
+	}
+	std::string DayName(const std::string& a_ymd)  // "2330年1月1日 周二"
+	{
+		if (a_ymd.size() < 10) return a_ymd;
+		const int y = std::atoi(a_ymd.c_str()), m = std::atoi(a_ymd.c_str() + 5), d = std::atoi(a_ymd.c_str() + 8);
+		char      buf[64];
+		if (Chinese()) std::snprintf(buf, sizeof(buf), "%d年%d月%d日 ", y, m, d);
+		else std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d ", y, m, d);
+		const auto idx = DayIndex(a_ymd);
+		return std::string(buf) + Weekday(int(((idx % 7) + 11) % 7));  // 1970-01-01 was a Thursday
+	}
+	std::string GameWhen(const Entry& e)  // the in-game date and clock
+	{
+		if (e.gameYmd.size() == 10) return DayName(e.gameYmd) + (e.gameTime.empty() ? "" : " " + e.gameTime);
+		return e.gameDate;
+	}
+
 	std::string EntrySub(const Entry& e)
 	{
-		std::string sub = RealTime(e.created, false);
+		std::string sub = DayName(DayOf(e));
 		const auto  where = e.Where();
 		if (!where.empty()) sub += " · " + where;
 		if (!e.tags.empty()) {
@@ -452,7 +476,7 @@ namespace
 	{
 		std::string month;
 		for (const auto* e : a_list) {
-			const auto m = MonthKey(e->created);
+			const auto m = MonthOf(*e);
 			if (m != month) {
 				month = m;
 				a_blocks.push_back({ { "h", MonthTitle(m) } });
@@ -464,8 +488,8 @@ namespace
 	int Streak()  // days in a row with an entry, ending today or yesterday
 	{
 		std::set<std::int64_t> days;
-		for (const auto& e : g_entries) days.insert(DayNumber(e.created));
-		std::int64_t d = DayNumber(NowMs());
+		for (const auto& e : g_entries) days.insert(DayIndex(DayOf(e)));
+		std::int64_t d = DayIndex(Today());
 		if (!days.count(d)) --d;
 		int n = 0;
 		while (days.count(d)) ++n, --d;
@@ -485,11 +509,11 @@ namespace
 			blocks.push_back(Link(T("写新日记", "New entry"), "new", T("记下此刻的地点、时间、天气和音乐", "Saves where, when, the weather and the music"), "E710"));
 			blocks.push_back(Link(T("搜索", "Search"), "search", nullptr, "E721"));
 			// on this day: the same calendar day in earlier years / months
-			const auto now = Local(NowMs());
+			const auto today = Today();
 			std::vector<const Entry*> otd;
 			for (const auto& e : g_entries) {
-				const auto t = Local(e.created);
-				if (t.tm_mday == now.tm_mday && (t.tm_mon != now.tm_mon || t.tm_year != now.tm_year) && DayKey(e.created) != DayKey(NowMs())) otd.push_back(&e);
+				const auto d = DayOf(e);
+				if (d.substr(8) == today.substr(8) && d != today) otd.push_back(&e);
 			}
 			if (!otd.empty()) blocks.push_back(Link(T("那年今日", "On this day"), "filter:otd:", json(std::to_string(otd.size()) + L(" 篇", " entries")), "E81C"));
 			if (g_entries.empty()) {
@@ -502,13 +526,13 @@ namespace
 		} else if (g_tab == 1) {
 			// the last 30 days as a chart, totals, then months
 			std::map<std::int64_t, int> perDay;
-			for (const auto& e : g_entries) ++perDay[DayNumber(e.created)];
-			const std::int64_t today = DayNumber(NowMs());
+			for (const auto& e : g_entries) ++perDay[DayIndex(DayOf(e))];
+			const std::int64_t today = DayIndex(Today());
 			json               series = json::array();
 			for (std::int64_t d = today - 29; d <= today; ++d) series.push_back(perDay.count(d) ? perDay[d] : 0);
 			blocks.push_back({ { "chart", series }, { "title", T("最近 30 天", "Last 30 days") } });
 			int thisMonth = 0;
-			for (const auto& e : g_entries) thisMonth += MonthKey(e.created) == MonthKey(NowMs());
+			for (const auto& e : g_entries) thisMonth += MonthOf(e) == Today().substr(0, 7);
 			blocks.push_back({ { "kv", { T("日记", "Entries"), std::to_string(g_entries.size()) } } });
 			blocks.push_back({ { "kv", { T("本月", "This month"), std::to_string(thisMonth) } } });
 			blocks.push_back({ { "kv", { T("连续天数", "Day streak"), std::to_string(Streak()) } } });
@@ -517,19 +541,12 @@ namespace
 			for (const auto& e : g_entries) starred += e.starred;
 			if (starred) blocks.push_back(Link(T("收藏", "Starred"), "filter:star:", json(std::to_string(starred)), "E734"));
 			std::map<std::string, std::map<std::string, int>, std::greater<>> months;  // month -> day -> count
-			for (const auto& e : g_entries) ++months[MonthKey(e.created)][DayKey(e.created)];
+			for (const auto& e : g_entries) ++months[MonthOf(e)][DayOf(e)];
 			for (const auto& [m, days] : months) {
 				blocks.push_back({ { "h", MonthTitle(m) } });
 				for (auto it = days.rbegin(); it != days.rend(); ++it) {
 					const auto& [day, n] = *it;
-					std::int64_t ms = 0;
-					for (const auto& e : g_entries) {
-						if (DayKey(e.created) == day) {
-							ms = e.created;
-							break;
-						}
-					}
-					blocks.push_back(Link(RealTime(ms, false), "filter:day:" + day, json(std::to_string(n) + L(" 篇", " entries")), "E787"));
+					blocks.push_back(Link(DayName(day), "filter:day:" + day, json(std::to_string(n) + L(" 篇", " entries")), "E787"));
 				}
 			}
 		} else if (g_tab == 2) {
@@ -565,15 +582,15 @@ namespace
 	{
 		const auto& k = g_filterKind;
 		const auto& v = g_filterValue;
-		if (k == "day") return DayKey(e.created) == v;
+		if (k == "day") return DayOf(e) == v;
 		if (k == "planet") return e.planet == v || (e.planet.empty() && (e.system == v || v == L("太空", "Space")));
 		if (k == "place") return e.place == v;
 		if (k == "tag") return std::find(e.tags.begin(), e.tags.end(), v) != e.tags.end();
 		if (k == "act") return e.activity == v;
 		if (k == "star") return e.starred;
 		if (k == "otd") {
-			const auto t = Local(e.created), now = Local(NowMs());
-			return t.tm_mday == now.tm_mday && DayKey(e.created) != DayKey(NowMs());
+			const auto d = DayOf(e), today = Today();
+			return d.substr(8) == today.substr(8) && d != today;
 		}
 		if (k == "search") {
 			if (v.empty()) return false;
@@ -632,8 +649,8 @@ namespace
 		auto kv = [&](json a_label, const std::string& a_value) {
 			if (!a_value.empty()) blocks.push_back({ { "kv", { std::move(a_label), a_value } } });
 		};
+		kv(T("游戏时间", "Game time"), GameWhen(*e));
 		kv(T("现实时间", "Real time"), RealTime(e->created));
-		kv(T("游戏时间", "Game time"), e->gameDate);
 		kv(T("地点", "Place"), e->Where());
 		kv(T("星系", "System"), e->system);
 		if (e->gps) {
@@ -643,7 +660,7 @@ namespace
 		}
 		if (!e->altitude.empty()) kv(T("海拔（地表相对）", "Altitude (local)"), e->altitude + " m");
 		kv(T("天气", "Weather"), Weather(*e));
-		kv(T("音乐", "Music"), e->music.empty() ? std::string{} : "♪ " + e->music);
+		kv(T("音乐", "Music"), e->music);
 		kv(T("活动", "Activity"), ActivityName(e->activity));
 		kv(T("任务", "Quest"), e->quest);
 		if (!e->tags.empty()) {
@@ -672,10 +689,10 @@ namespace
 			const auto here = !Query("place").empty() ? Query("place") : !Query("planet").empty() ? Query("planet") : Query("system");
 			blocks.push_back(Link(T("   用当前地点", "   Use where I am"), "place-now", json(here.empty() ? L("位置未知", "unknown") : here), "E81D"));
 		}
-		blocks.push_back(Link(T("音乐", "Music"), "ed-music", json(e->music.empty() ? L("无", "none") : "♪ " + e->music), "E8D6"));
+		blocks.push_back(Link(T("音乐", "Music"), "ed-music", json(e->music.empty() ? L("无", "none") : e->music), "E8D6"));
 		{
 			const auto now = Query("music_playing") == "1" ? Query("music_title") : std::string{};
-			blocks.push_back(Link(T("   用正在播放的", "   Use what is playing"), "music-now", json(now.empty() ? L("未在播放", "nothing playing") : "♪ " + now), "E768"));
+			blocks.push_back(Link(T("   用正在播放的", "   Use what is playing"), "music-now", json(now.empty() ? L("未在播放", "nothing playing") : now), "E768"));
 		}
 		std::string tags;
 		for (const auto& x : e->tags) tags += (tags.empty() ? "#" : " #") + x;
@@ -730,17 +747,16 @@ namespace
 		if (!e) return HomePage();
 		json blocks = json::array();
 		blocks.push_back(Link(T("拍新照片", "Take a new photo"), "shoot", T("打开相机；拍好回来，新照片会加进这篇日记", "Opens the camera; the new photo joins this entry when you come back"), "E722"));
-		blocks.push_back({ { "note", T("Enter 添加或移除。最近 40 张，最新的在前。", "Enter adds or removes. The latest 40, newest first.") } });
+		blocks.push_back({ { "note", T("方向键选择，Enter 添加或移除（打勾的已添加）。最近 40 张，最新的在前。", "Arrows pick, Enter adds or removes (checked: added). The latest 40, newest first.") } });
 		int n = 0;
 		for (auto it = g_photoList.begin(); it != g_photoList.end() && n < 40; ++it) {
 			if (!it->is_object() || !(*it).contains("path")) continue;
 			const auto path = (*it)["path"].get<std::string>();
 			const bool on = std::find(e->photos.begin(), e->photos.end(), path) != e->photos.end();
-			std::string sub = it->value("place", std::string{});
-			const auto  date = it->value("date", std::string{});
-			if (!date.empty()) sub += (sub.empty() ? "" : " · ") + date;
-			json b = Link((on ? "✓ " : "") + (sub.empty() ? L("照片", "Photo") : sub), "photo:" + std::to_string(n), json(on ? L("已添加", "added") : L("未添加", "not added")));
-			b["thumb"] = path;
+			// a masonry grid like the Gallery's (phone block "tile"); added photos carry a check badge
+			json b{ { "tile", path }, { "to", "photo:" + std::to_string(n) }, { "on", on } };
+			const auto place = it->value("place", std::string{});
+			if (!place.empty()) b["sub"] = place;
 			blocks.push_back(b);
 			++n;
 		}
@@ -798,10 +814,15 @@ namespace
 			blocks.push_back({ { "rich", "## " + EditorMarkup() } });
 			prompts = json::array({ json::array({ "Enter", T("确定", "OK") }), json::array({ "Esc", T("取消", "Cancel") }) });
 		} else {
+			if (g_ed.field == "body") {  // the entry's photos above the text (pictures only)
+				if (const Entry* e = Find(g_entry)) {
+					for (const auto& p : e->photos) blocks.push_back({ { "tile", p } });
+				}
+			}
 			blocks.push_back({ { "rich", EditorMarkup() } });
 			blocks.push_back({ { "hr", true } });
-			blocks.push_back({ { "note", T("Ctrl+B 粗体 · Ctrl+U 下划线 · Ctrl+D 删除线 · Ctrl+H 高亮 · Ctrl+1 / 2 标题 · Ctrl+L 列表 · Ctrl+T 待办 · Ctrl+Q 引用 · Ctrl+Enter 勾选 · Ctrl+E 活动、地点、音乐、标签、照片",
-				"Ctrl+B bold · Ctrl+U underline · Ctrl+D strike · Ctrl+H highlight · Ctrl+1 / 2 heading · Ctrl+L list · Ctrl+T to-do · Ctrl+Q quote · Ctrl+Enter check · Ctrl+E activity, place, music, tags, photos") } });
+			blocks.push_back({ { "note", T("Ctrl+B 粗体 · Ctrl+U 下划线 · Ctrl+D 删除线 · Ctrl+H 高亮 · Ctrl+1 / 2 标题 · Ctrl+L 列表 · Ctrl+T 待办 · Ctrl+Q 引用 · Ctrl+Enter 勾选 · Ctrl+P 拍照 · Ctrl+E 活动、地点、音乐、标签、照片",
+				"Ctrl+B bold · Ctrl+U underline · Ctrl+D strike · Ctrl+H highlight · Ctrl+1 / 2 heading · Ctrl+L list · Ctrl+T to-do · Ctrl+Q quote · Ctrl+Enter check · Ctrl+P photo · Ctrl+E activity, place, music, tags, photos") } });
 			prompts = json::array({ json::array({ "Esc", T("完成", "Done") }), json::array({ "Ctrl+B", T("粗体", "Bold") }), json::array({ "Ctrl+E", T("详情", "Details") }) });
 		}
 		return { { "id", "editor:" + g_ed.field }, { "title", title }, { "back", "ed:done" }, { "prompts", prompts }, { "blocks", blocks } };
@@ -1029,7 +1050,7 @@ namespace
 	}
 
 	// Ctrl+E while writing: the body is kept, the details page opens, its Back goes on writing
-	void PauseForDetails()
+	void PauseForDetails(bool a_show = true)
 	{
 		if (g_ed.field != "body" || !Find(g_entry)) return;
 		SaveBody();
@@ -1040,7 +1061,8 @@ namespace
 		g_ed.comp.clear();
 		g_ed.cand.clear();
 		g_detailsFromEditor = true;
-		Go(Page::kDetails);
+		if (a_show) Go(Page::kDetails);
+		else g_page = Page::kDetails;
 	}
 
 	void ResumeWriting()
@@ -1073,6 +1095,11 @@ namespace
 			case 'Q': ToggleLine("> "); break;
 			case 'S': return FinishEditor(true);
 			case 'E': return PauseForDetails();
+			case 'P':  // a photo now: the camera, then back to writing with the photo in the entry
+				if (g_ed.field != "body" || !HasFetch()) return;
+				PauseForDetails(false);
+				g_api->Fetch(g_app, "photos", "pre-shot");
+				return;
 			case STARPHONE_VK_RETURN: {  // tick / untick a to-do
 				const std::size_t s = LineStart(g_ed.caret);
 				if (t.compare(s, 4, "[ ] ") == 0) t[s + 1] = 'x', g_ed.dirty = true;
@@ -1334,14 +1361,7 @@ namespace
 			}
 			Show();
 		} else if (to == "shoot" && e) {
-			g_newestBefore.clear();
-			for (auto it = g_photoList.begin(); it != g_photoList.end(); ++it) {
-				if (it->is_object() && it->contains("path")) {
-					g_newestBefore = (*it)["path"].get<std::string>();
-					break;
-				}
-			}
-			g_waitShot = g_api->Action(g_app, "open_camera", "{}", "shot") == 0;
+			if (HasFetch()) g_api->Fetch(g_app, "photos", "pre-shot");  // the newest photo now, then the camera
 		} else if (to == "recapture" && e) {
 			Capture(*e);
 			SaveEntry(*e);
@@ -1361,8 +1381,11 @@ namespace
 			if (g_page == Page::kEditor && !Find(g_entry) && g_ed.field != "search") g_page = Page::kHome;
 			if (g_page == Page::kEditor && HasCapture()) g_api->TextCapture(g_app, 1);  // came back to the editor
 			if (g_page != Page::kHome && g_page != Page::kList && g_page != Page::kEditor && !Find(g_entry)) g_page = Page::kHome;
-			if (g_page == Page::kPhotos && HasFetch()) g_api->Fetch(g_app, "photos", "photos");  // back from the camera
-			if (g_waitShot) g_api->SetTimer(g_app, "shot", 1500, 1);  // the photo file may come a moment later
+			if ((g_page == Page::kPhotos || g_waitShot) && HasFetch()) g_api->Fetch(g_app, "photos", "photos");  // back from the camera
+			if (g_waitShot) {
+				g_shotPolls = 0;
+				g_api->SetTimer(g_app, "shot", 1500, 1);  // the photo file may come a moment later
+			}
 			Show();
 			break;
 		case STARPHONE_EVENT_CLOSE:
@@ -1406,8 +1429,12 @@ namespace
 		case STARPHONE_EVENT_TIMER:
 			if (target == "autosave" && g_page == Page::kEditor && g_ed.field == "body" && g_ed.dirty) SaveBody();
 			if (target == "shot") {
-				if (g_waitShot && g_page == Page::kPhotos && HasFetch()) g_api->Fetch(g_app, "photos", "photos");
-				else g_api->SetTimer(g_app, "shot", 0, 0);
+				if (g_waitShot && HasFetch() && ++g_shotPolls <= 8) {
+					g_api->Fetch(g_app, "photos", "photos");
+				} else {
+					g_waitShot = false;  // no photo after all
+					g_api->SetTimer(g_app, "shot", 0, 0);
+				}
 			}
 			break;
 		case STARPHONE_EVENT_DIALOG:
@@ -1422,7 +1449,19 @@ namespace
 		case STARPHONE_EVENT_FETCH: {
 			if (ev->value != 1) break;
 			const json j = json::parse(text, nullptr, false);
-			if (target == "photos" && j.is_array()) {
+			if (target == "pre-shot" && j.is_array()) {
+				// the newest photo before the camera opens: a newer one afterwards is the one taken
+				g_photoList = j;
+				g_newestBefore.clear();
+				for (auto it = g_photoList.begin(); it != g_photoList.end(); ++it) {
+					if (it->is_object() && it->contains("path")) {
+						g_newestBefore = (*it)["path"].get<std::string>();
+						break;
+					}
+				}
+				g_waitShot = g_api->Action(g_app, "open_camera", "{}", "shot") == 0;
+				if (!g_waitShot && g_detailsFromEditor && g_page != Page::kEditor && g_page != Page::kPhotos) ResumeWriting();  // no camera
+			} else if (target == "photos" && j.is_array()) {
 				g_photoList = j;
 				// back from the camera: the photo taken there joins the entry
 				if (g_waitShot) {
@@ -1441,9 +1480,16 @@ namespace
 							e->edited = NowMs();
 							SaveEntry(*e);
 						}
+						// back to where the photo belongs: the text being written, else the entry
+						if (g_detailsFromEditor) {
+							ResumeWriting();
+							return 0;
+						}
+						g_page = Page::kEntry;
+						g_anim = "pop";
 					}
 				}
-				if (g_page == Page::kPhotos) Show();
+				if (g_page == Page::kPhotos || g_page == Page::kEntry) Show();
 			} else if (target == "questlist" && j.is_array()) {
 				g_questList = j;
 				if (g_page == Page::kActivity) Show();
