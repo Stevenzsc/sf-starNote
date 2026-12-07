@@ -1265,8 +1265,10 @@ namespace
 		g_app = g_api->RegisterApp(&d);
 		REX::INFO("StarNote registered with the phone as app {}", g_app);
 		if (g_app >= 0) {
-			g_api->SetName(g_app, "ru", "Дневник");
-			g_api->SetName(g_app, "ja", "星記");
+			if (g_api->size >= offsetof(StarPhoneAPI, SetName) + sizeof(void*)) {
+				g_api->SetName(g_app, "ru", "Дневник");
+				g_api->SetName(g_app, "ja", "星記");
+			}
 			Show();
 		}
 	}
