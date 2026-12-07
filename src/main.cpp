@@ -446,10 +446,10 @@ namespace
 	};
 	Editor g_ed;
 
-	// Length limits, in characters as shown (markup not counted). An entry of 10 000: a long journal page; its JSON
+	// Length limits, in characters as shown (markup not counted). An entry of 2 000: a full journal page; its JSON
 	// (at most 3 bytes a CJK character, plus styles) stays well inside StarPhone's 64 KB per saved value, and the
 	// phone lays the whole text out again on every key without a hitch. One-line fields (tag, place, ...): 40.
-	constexpr int         kMaxBodyChars = 10000;
+	constexpr int         kMaxBodyChars = 2000;
 	constexpr int         kMaxLineChars = 40;
 	constexpr std::size_t kMaxClipBytes = 256 * 1024;  // a bigger clipboard is not even read
 
