@@ -34,7 +34,7 @@ Typing goes to the journal only while the editor is open; the game gets no keybo
 
 ## Requirements
 
-SFSE, StarPhone Pro Max with App API TextCapture (1.6.0 or newer).
+SFSE, StarPhone Pro Max with App API TextCapture (1.5.1 or newer).
 
 ## Build
 
