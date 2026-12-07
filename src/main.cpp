@@ -384,6 +384,8 @@ namespace
 	int         g_tab = 0;  // home: 0 timeline, 1 calendar, 2 places, 3 tags
 	std::string g_entry;    // open entry id
 	Page        g_entryBack = Page::kHome;  // where Back on an entry goes (home or a list)
+	bool        g_detailsFromEditor = false;  // details opened while writing (Ctrl+E): Back goes on writing
+	std::size_t g_bodyCaret = std::string::npos;  // where the body's caret was when writing paused for details
 	std::string g_filterKind, g_filterValue;
 	std::string g_anim;  // next page's slide
 	json        g_photoList = json::array();  // last Fetch "photos"
@@ -392,7 +394,7 @@ namespace
 	// ---- editor ----
 	struct Editor
 	{
-		std::string              field;  // "body", "tag", "activity", "search"
+		std::string              field;  // "body", "tag", "activity", "place", "music", "quest", "search"
 		std::string              text;
 		std::size_t              caret = 0;  // byte offset
 		std::string              comp;       // IME composition
@@ -619,7 +621,8 @@ namespace
 	{
 		std::string s;
 		if (!e.temperature.empty()) s += e.temperature + " °C";
-		if (!e.pressure.empty()) s += (s.empty() ? "" : " · ") + (std::atof(e.pressure.c_str()) > 0.01 ? e.pressure + " atm" : L("无大气", "no atmosphere"));
+		// StarPhone 1.5.1 wrote "0.00" when the planet's pressure was not known (Akila): only real values are shown
+		if (std::atof(e.pressure.c_str()) > 0.0) s += (s.empty() ? "" : " · ") + e.pressure + " atm";
 		if (!e.gravity.empty()) s += (s.empty() ? "" : " · ") + e.gravity + " g";
 		return s;
 	}
@@ -668,13 +671,17 @@ namespace
 		const Entry* e = Find(g_entry);
 		if (!e) return HomePage();
 		json blocks = json::array();
+		if (g_detailsFromEditor) blocks.push_back(Link(T("继续写", "Back to writing"), "entry", nullptr, "E70F"));
 		blocks.push_back(Link(T("活动", "Activity"), "activity", json(e->activity.empty() ? L("未设置", "not set") : ActivityName(e->activity)), "E7C3"));
+		blocks.push_back(Link(T("地点", "Place"), "ed-place", json(e->Where().empty() ? L("未设置", "not set") : e->Where()), "E707"));
+		blocks.push_back(Link(T("音乐", "Music"), "ed-music", json(e->music.empty() ? L("无", "none") : "♪ " + e->music), "E8D6"));
 		std::string tags;
 		for (const auto& x : e->tags) tags += (tags.empty() ? "#" : " #") + x;
 		blocks.push_back(Link(T("标签", "Tags"), "tags", json(tags.empty() ? L("无", "none") : tags), "E8EC"));
 		blocks.push_back(Link(T("照片", "Photos"), "photos", json(std::to_string(e->photos.size()) + L(" 张", " photos")), "E91B"));
 		blocks.push_back(Link(T("用此刻的状态更新", "Update to now"), "recapture",
 			T("地点、游戏时间、天气、海拔和音乐换成现在的", "Place, game time, weather, altitude and music from now"), "E72C"));
+		if (!g_detailsFromEditor) blocks.push_back(Link(T("编辑正文", "Edit text"), "edit", nullptr, "E70F"));
 		return { { "id", "details:" + e->id }, { "title", T("详情", "Details") }, { "back", "entry" }, { "blocks", blocks } };
 	}
 
@@ -776,6 +783,8 @@ namespace
 		if (g_ed.field == "body") title = L("写日记", "Write");
 		else if (g_ed.field == "tag") title = L("新标签", "New tag");
 		else if (g_ed.field == "activity") title = L("活动", "Activity");
+		else if (g_ed.field == "place") title = L("地点", "Place");
+		else if (g_ed.field == "music") title = L("音乐", "Music");
 		else title = L("搜索", "Search");
 		if (!HasCapture()) {
 			blocks.push_back({ { "p", T("需要更新 StarPhone Pro Max：这个版本还不能用实体键盘打字。", "Update StarPhone Pro Max: this version cannot type with the real keyboard yet.") } });
@@ -788,9 +797,9 @@ namespace
 		} else {
 			blocks.push_back({ { "rich", EditorMarkup() } });
 			blocks.push_back({ { "hr", true } });
-			blocks.push_back({ { "note", T("Ctrl+B 粗体 · Ctrl+U 下划线 · Ctrl+D 删除线 · Ctrl+H 高亮 · Ctrl+1 / 2 标题 · Ctrl+L 列表 · Ctrl+T 待办 · Ctrl+Q 引用 · Ctrl+Enter 勾选",
-				"Ctrl+B bold · Ctrl+U underline · Ctrl+D strike · Ctrl+H highlight · Ctrl+1 / 2 heading · Ctrl+L list · Ctrl+T to-do · Ctrl+Q quote · Ctrl+Enter check") } });
-			prompts = json::array({ json::array({ "Esc", T("完成", "Done") }), json::array({ "Ctrl+B", T("粗体", "Bold") }), json::array({ "Ctrl+L", T("列表", "List") }) });
+			blocks.push_back({ { "note", T("Ctrl+B 粗体 · Ctrl+U 下划线 · Ctrl+D 删除线 · Ctrl+H 高亮 · Ctrl+1 / 2 标题 · Ctrl+L 列表 · Ctrl+T 待办 · Ctrl+Q 引用 · Ctrl+Enter 勾选 · Ctrl+E 活动、地点、音乐、标签、照片",
+				"Ctrl+B bold · Ctrl+U underline · Ctrl+D strike · Ctrl+H highlight · Ctrl+1 / 2 heading · Ctrl+L list · Ctrl+T to-do · Ctrl+Q quote · Ctrl+Enter check · Ctrl+E activity, place, music, tags, photos") } });
+			prompts = json::array({ json::array({ "Esc", T("完成", "Done") }), json::array({ "Ctrl+B", T("粗体", "Bold") }), json::array({ "Ctrl+E", T("详情", "Details") }) });
 		}
 		return { { "id", "editor:" + g_ed.field }, { "title", title }, { "back", "ed:done" }, { "prompts", prompts }, { "blocks", blocks } };
 	}
@@ -868,6 +877,13 @@ namespace
 				SaveIds();
 				next = Page::kHome;
 			}
+		} else if (a_ok && (g_ed.field == "place" || g_ed.field == "music")) {
+			if (Entry* e = Find(g_entry)) {
+				(g_ed.field == "place" ? e->place : e->music) = Plain(value);
+				if (g_ed.field == "place" && !value.empty()) e->locationId.clear();
+				e->edited = NowMs();
+				SaveEntry(*e);
+			}
 		} else if (a_ok && !value.empty()) {
 			const auto plain = Plain(value);
 			if (g_ed.field == "tag") {
@@ -938,6 +954,90 @@ namespace
 		g_ed.caret -= m.size();
 	}
 
+	// Inline markers (** __ ~~ ==) are not drawn, so the caret never stops inside or between them: it steps over
+	// them, and Backspace / Delete remove the character next to them. A pair left with nothing inside goes away.
+	bool MarkAt(std::size_t a_i)
+	{
+		// scanned from the start, as the page reads it: "****" is two markers (0 and 2), never one at 1
+		const auto& t = g_ed.text;
+		std::size_t i = 0;
+		while (i + 1 < t.size() && i <= a_i) {
+			const char ch = t[i];
+			if (ch == '\\') {
+				i += 2;
+				continue;
+			}
+			if (ch == t[i + 1] && (ch == '*' || ch == '_' || ch == '~' || ch == '=')) {
+				if (i == a_i) return true;
+				i += 2;
+				continue;
+			}
+			++i;
+		}
+		return false;
+	}
+
+	std::size_t SkipMarksRight(std::size_t a_c)
+	{
+		while (MarkAt(a_c)) a_c += 2;
+		return a_c;
+	}
+
+	std::size_t SkipMarksLeft(std::size_t a_c)
+	{
+		while (a_c >= 2 && MarkAt(a_c - 2)) a_c -= 2;
+		return a_c;
+	}
+
+	// the caret is never between the two characters of a marker
+	void SnapCaret()
+	{
+		if (g_ed.caret > 0 && MarkAt(g_ed.caret - 1)) --g_ed.caret;
+	}
+
+	// empty pairs ("****") go away, the caret kept in place
+	void DropEmptyPairs()
+	{
+		auto& t = g_ed.text;
+		for (const char* m : { "****", "____", "~~~~", "====" }) {
+			for (auto p = t.find(m); p != std::string::npos; p = t.find(m, p)) {
+				if (!MarkAt(p) || !MarkAt(p + 2)) {
+					++p;
+					continue;
+				}
+				t.erase(p, 4);
+				if (g_ed.caret > p + 4) g_ed.caret -= 4;
+				else if (g_ed.caret > p) g_ed.caret = p;
+			}
+		}
+	}
+
+	// Ctrl+E while writing: the body is kept, the details page opens, its Back goes on writing
+	void PauseForDetails()
+	{
+		if (g_ed.field != "body" || !Find(g_entry)) return;
+		SaveBody();
+		g_bodyCaret = g_ed.caret;
+		if (HasCapture()) g_api->TextCapture(g_app, 0);
+		g_api->SetTimer(g_app, "autosave", 0, 0);
+		g_ed.typing = false;
+		g_ed.comp.clear();
+		g_ed.cand.clear();
+		g_detailsFromEditor = true;
+		Go(Page::kDetails);
+	}
+
+	void ResumeWriting()
+	{
+		const Entry* e = Find(g_entry);
+		g_detailsFromEditor = false;
+		if (!e) return Go(Page::kHome, "pop");
+		OpenEditor("body", e->body, false, Page::kEntry);
+		if (g_bodyCaret <= g_ed.text.size()) g_ed.caret = g_bodyCaret;
+		g_bodyCaret = std::string::npos;
+		Show();
+	}
+
 	void EditKey(int a_vk, int a_mods)
 	{
 		auto&      t = g_ed.text;
@@ -956,6 +1056,7 @@ namespace
 			case 'T': ToggleLine("[ ] "); break;
 			case 'Q': ToggleLine("> "); break;
 			case 'S': return FinishEditor(true);
+			case 'E': return PauseForDetails();
 			case STARPHONE_VK_RETURN: {  // tick / untick a to-do
 				const std::size_t s = LineStart(g_ed.caret);
 				if (t.compare(s, 4, "[ ] ") == 0) t[s + 1] = 'x', g_ed.dirty = true;
@@ -970,19 +1071,45 @@ namespace
 			return;
 		}
 		switch (a_vk) {
-		case STARPHONE_VK_BACK:
-			if (g_ed.caret > 0) {
-				const auto p = PrevChar(t, g_ed.caret);
-				t.erase(p, g_ed.caret - p);
-				g_ed.caret = p;
+		case STARPHONE_VK_BACK: {
+			SnapCaret();
+			const std::size_t c = SkipMarksLeft(g_ed.caret);
+			if (c < g_ed.caret && MarkAt(g_ed.caret) && t.compare(g_ed.caret - 2, 2, t, g_ed.caret, 2) == 0 && c + 2 == g_ed.caret) {
+				// the caret in an empty pair (just made with Ctrl+B ...): the pair goes
+				t.erase(c, 4);
+				g_ed.caret = c;
 				g_ed.dirty = true;
+			} else if (c > 0) {
+				const auto p = PrevChar(t, c);
+				t.erase(p, c - p);
+				g_ed.caret -= c - p;
+				g_ed.dirty = true;
+				DropEmptyPairs();
 			}
 			break;
-		case STARPHONE_VK_DELETE:
-			if (g_ed.caret < t.size()) t.erase(g_ed.caret, NextChar(t, g_ed.caret) - g_ed.caret), g_ed.dirty = true;
+		}
+		case STARPHONE_VK_DELETE: {
+			SnapCaret();
+			const std::size_t c = SkipMarksRight(g_ed.caret);
+			if (c < t.size()) {
+				t.erase(c, NextChar(t, c) - c);
+				g_ed.dirty = true;
+				DropEmptyPairs();
+			}
 			break;
-		case STARPHONE_VK_LEFT: g_ed.caret = PrevChar(t, g_ed.caret); break;
-		case STARPHONE_VK_RIGHT: g_ed.caret = NextChar(t, g_ed.caret); break;
+		}
+		case STARPHONE_VK_LEFT: {
+			SnapCaret();
+			const std::size_t c = SkipMarksLeft(g_ed.caret);
+			g_ed.caret = c > 0 ? PrevChar(t, c) : c;
+			break;
+		}
+		case STARPHONE_VK_RIGHT: {
+			SnapCaret();
+			const std::size_t c = SkipMarksRight(g_ed.caret);
+			g_ed.caret = c < t.size() ? NextChar(t, c) : c;
+			break;
+		}
 		case STARPHONE_VK_HOME: g_ed.caret = LineStart(g_ed.caret); break;
 		case STARPHONE_VK_END: g_ed.caret = LineEnd(g_ed.caret); break;
 		case STARPHONE_VK_PRIOR: g_ed.caret = 0; break;
@@ -1030,6 +1157,7 @@ namespace
 		case STARPHONE_VK_TAB: Insert("    "); break;
 		default: return;
 		}
+		SnapCaret();
 		Show();
 	}
 
@@ -1086,14 +1214,18 @@ namespace
 		} else if (starts("open:")) {
 			g_entryBack = g_page == Page::kList ? Page::kList : Page::kHome;
 			g_entry = to.substr(5);
+			g_detailsFromEditor = false;
 			Go(Page::kEntry);
 		} else if (to == "entry") {
-			Go(Page::kEntry, "pop");
+			if (g_detailsFromEditor && g_page == Page::kDetails) ResumeWriting();
+			else Go(Page::kEntry, "pop");
 		} else if (to == "edit" && e) {
+			g_detailsFromEditor = false;
 			OpenEditor("body", e->body, false, Page::kEntry);
 		} else if (to == "ed:done") {
 			FinishEditor(!g_ed.line);
 		} else if (to == "details" && e) {
+			if (g_page == Page::kEntry) g_detailsFromEditor = false;
 			Go(Page::kDetails, g_page == Page::kEntry ? "push" : "pop");
 		} else if (starts("star:") && e) {
 			e->starred = to.back() == '1';
@@ -1110,7 +1242,13 @@ namespace
 			SaveEntry(*e);
 			Go(Page::kDetails, "pop");
 		} else if (to == "act-custom" && e) {
-			OpenEditor("activity", "", true, Page::kDetails);
+			bool preset = false;
+			for (const auto& a : kActivities) preset |= e->activity == a.key;
+			OpenEditor("activity", preset ? std::string{} : e->activity, true, Page::kDetails);
+		} else if (to == "ed-place" && e) {
+			OpenEditor("place", e->place, true, Page::kDetails);
+		} else if (to == "ed-music" && e) {
+			OpenEditor("music", e->music, true, Page::kDetails);
 		} else if (starts("quest:") && e) {
 			e->quest = to.substr(6);
 			SaveEntry(*e);
