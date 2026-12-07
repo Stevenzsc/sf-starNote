@@ -1,0 +1,1282 @@
+// StarNote (星记): a journal app for StarPhone Pro Max, in the spirit of Day One.
+//
+// Every entry keeps when it was written (real time and game time) and where (system, planet, place, coordinates,
+// altitude), the planet's weather, the track the phone's Music app was playing, an activity, tags, photos and a
+// rich text body typed with the real keyboard and IME (StarPhoneAPI TextCapture).
+//
+// Pages: home (tabs: timeline / calendar / places / tags), a filtered list, an entry, the editor (body or one line),
+// entry details (activity, tags, photos, refresh the metadata), search.
+// Storage: StoreSet per character: "ids" (JSON array, newest first) and "e:<id>" (one entry as JSON).
+
+#include "SFSE/SFSE.h"
+
+#include "StarPhoneAPI.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <functional>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <ctime>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+using json = nlohmann::json;
+
+namespace
+{
+	const StarPhoneAPI* g_api = nullptr;
+	int32_t             g_app = -1;
+
+	bool HasCapture() { return g_api && g_api->size >= offsetof(StarPhoneAPI, TextCapture) + sizeof(void*); }
+	bool HasFetch() { return g_api && g_api->size >= offsetof(StarPhoneAPI, Fetch) + sizeof(void*); }
+
+	// text in both UI languages
+	json T(const char* a_zh, const char* a_en) { return json{ { "zh", a_zh }, { "en", a_en } }; }
+	bool Chinese() { return !g_api || g_api->Language() == 1; }
+	std::string L(const char* a_zh, const char* a_en) { return Chinese() ? a_zh : a_en; }
+
+	std::string Query(const char* a_key)
+	{
+		char       buf[512];
+		const auto n = g_api->Query(a_key, buf, sizeof(buf));
+		return n < 0 ? std::string{} : std::string(buf);
+	}
+
+	// ---- UTF-8 ----
+	bool        Cont(unsigned char a_c) { return (a_c & 0xC0) == 0x80; }
+	std::size_t PrevChar(const std::string& a_s, std::size_t a_i)
+	{
+		if (a_i == 0) return 0;
+		--a_i;
+		while (a_i > 0 && Cont(static_cast<unsigned char>(a_s[a_i]))) --a_i;
+		return a_i;
+	}
+	std::size_t NextChar(const std::string& a_s, std::size_t a_i)
+	{
+		if (a_i >= a_s.size()) return a_s.size();
+		++a_i;
+		while (a_i < a_s.size() && Cont(static_cast<unsigned char>(a_s[a_i]))) ++a_i;
+		return a_i;
+	}
+	int Chars(const std::string& a_s, std::size_t a_from, std::size_t a_to)
+	{
+		int n = 0;
+		for (std::size_t i = a_from; i < a_to && i < a_s.size(); ++i) {
+			if (!Cont(static_cast<unsigned char>(a_s[i]))) ++n;
+		}
+		return n;
+	}
+	std::size_t Advance(const std::string& a_s, std::size_t a_i, int a_chars, std::size_t a_limit)
+	{
+		while (a_chars-- > 0 && a_i < a_limit) a_i = NextChar(a_s, a_i);
+		return std::min(a_i, a_limit);
+	}
+	std::string Cut(const std::string& a_s, int a_chars)
+	{
+		const std::size_t end = Advance(a_s, 0, a_chars, a_s.size());
+		return end < a_s.size() ? a_s.substr(0, end) + "…" : a_s;
+	}
+
+	// markup removed (titles, previews, search)
+	std::string Plain(const std::string& a_s)
+	{
+		std::string out;
+		for (std::size_t i = 0; i < a_s.size();) {
+			if (a_s[i] == '\\' && i + 1 < a_s.size()) {
+				const std::size_t n = NextChar(a_s, i + 1);
+				out += a_s.substr(i + 1, n - i - 1);
+				i = n;
+				continue;
+			}
+			if (a_s.compare(i, 2, "**") == 0 || a_s.compare(i, 2, "__") == 0 || a_s.compare(i, 2, "~~") == 0 || a_s.compare(i, 2, "==") == 0) {
+				i += 2;
+				continue;
+			}
+			out += a_s[i++];
+		}
+		return out;
+	}
+	std::string StripLinePrefix(std::string a_line)
+	{
+		for (const char* p : { "## ", "# ", "- ", "> ", "[ ] ", "[x] ", "[X] " }) {
+			if (a_line.rfind(p, 0) == 0) return a_line.substr(std::char_traits<char>::length(p));
+		}
+		return a_line;
+	}
+	// markup characters a typed tag / one-line value must not start
+	std::string Escape(const std::string& a_s)
+	{
+		std::string out;
+		for (const char c : a_s) {
+			if (c == '*' || c == '_' || c == '~' || c == '=' || c == '{' || c == '\\') out += '\\';
+			out += c;
+		}
+		return out;
+	}
+
+	// ---- time ----
+	std::int64_t NowMs()
+	{
+		return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+	}
+	std::tm Local(std::int64_t a_ms)
+	{
+		const std::time_t t = std::time_t(a_ms / 1000);
+		std::tm           tm{};
+		localtime_s(&tm, &t);
+		return tm;
+	}
+	std::string Weekday(int a_wd)
+	{
+		static const char* zh[] = { "周日", "周一", "周二", "周三", "周四", "周五", "周六" };
+		static const char* en[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+		return Chinese() ? zh[a_wd % 7] : en[a_wd % 7];
+	}
+	std::string RealTime(std::int64_t a_ms, bool a_withTime = true)
+	{
+		const auto tm = Local(a_ms);
+		char       buf[64];
+		if (Chinese()) std::snprintf(buf, sizeof(buf), "%d年%d月%d日 ", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+		else std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d ", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+		std::string s = std::string(buf) + Weekday(tm.tm_wday);
+		if (a_withTime) {
+			std::snprintf(buf, sizeof(buf), " %02d:%02d", tm.tm_hour, tm.tm_min);
+			s += buf;
+		}
+		return s;
+	}
+	std::string MonthKey(std::int64_t a_ms)  // "2026-12"
+	{
+		const auto tm = Local(a_ms);
+		char       buf[16];
+		std::snprintf(buf, sizeof(buf), "%04d-%02d", tm.tm_year + 1900, tm.tm_mon + 1);
+		return buf;
+	}
+	std::string DayKey(std::int64_t a_ms)  // "2026-12-07"
+	{
+		const auto tm = Local(a_ms);
+		char       buf[16];
+		std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+		return buf;
+	}
+	std::string MonthTitle(const std::string& a_key)
+	{
+		const int y = std::atoi(a_key.c_str()), m = std::atoi(a_key.c_str() + 5);
+		static const char* en[] = { "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+		char buf[48];
+		if (Chinese()) std::snprintf(buf, sizeof(buf), "%d年%d月", y, m);
+		else std::snprintf(buf, sizeof(buf), "%s %d", en[std::clamp(m, 1, 12) - 1], y);
+		return buf;
+	}
+	std::int64_t DayNumber(std::int64_t a_ms)  // local days since the epoch
+	{
+		const auto tm = Local(a_ms);
+		std::tm    t = tm;
+		t.tm_hour = 12, t.tm_min = 0, t.tm_sec = 0;
+		return std::int64_t(_mkgmtime(&t) / 86400);
+	}
+
+	// ---- activities (Day One's activity, Starfield's verbs) ----
+	struct Activity
+	{
+		const char* key;
+		const char* zh;
+		const char* en;
+		const char* icon;
+	};
+	constexpr Activity kActivities[] = {
+		{ "explore", "探索", "Exploring", "E909" },   { "combat", "战斗", "Combat", "E7C1" },        { "trade", "交易", "Trading", "E719" },
+		{ "pilot", "驾驶飞船", "Piloting", "E709" },   { "quest", "任务", "Questing", "E7C3" },      { "outpost", "建造前哨", "Outpost building", "E80F" },
+		{ "research", "研究", "Research", "E9D2" },   { "mining", "采矿", "Mining", "E7EF" },        { "social", "社交", "Socializing", "E716" },
+		{ "rest", "休息", "Resting", "E708" },        { "stealth", "潜行", "Sneaking", "E7B3" },
+	};
+	std::string ActivityName(const std::string& a_a)
+	{
+		for (const auto& a : kActivities) {
+			if (a_a == a.key) return L(a.zh, a.en);
+		}
+		return a_a;  // the player's own words
+	}
+
+	// ---- entries ----
+	struct Entry
+	{
+		std::string              id;
+		std::int64_t             created = 0, edited = 0;  // real time, ms
+		std::string              body;                     // rich text markup
+		std::string              gameDate;                 // as the phone shows it
+		double                   gameHours = -1;
+		std::string              system, planet, place, locationId;
+		bool                     gps = false;
+		double                   lat = 0, lon = 0;
+		std::string              altitude, temperature, pressure, gravity;  // "" unknown
+		std::string              music;
+		std::string              activity, quest;
+		std::vector<std::string> tags, photos;
+		bool                     starred = false;
+
+		std::string Title() const
+		{
+			std::size_t start = 0;
+			while (start <= body.size()) {
+				std::size_t end = body.find('\n', start);
+				if (end == std::string::npos) end = body.size();
+				auto line = Plain(StripLinePrefix(body.substr(start, end - start)));
+				while (!line.empty() && line.back() == ' ') line.pop_back();
+				if (!line.empty()) return Cut(line, 28);
+				start = end + 1;
+			}
+			return L("无标题", "Untitled");
+		}
+		std::string Preview() const  // the text after the title line
+		{
+			const auto nl = body.find('\n');
+			if (nl == std::string::npos) return {};
+			std::string rest;
+			for (char c : Plain(body.substr(nl + 1))) rest += c == '\n' ? ' ' : c;
+			return Cut(rest, 40);
+		}
+		std::string Where() const
+		{
+			if (!place.empty() && !planet.empty() && place != planet) return place + " · " + planet;
+			if (!place.empty()) return place;
+			if (!planet.empty()) return planet;
+			return system;
+		}
+	};
+
+	json ToJson(const Entry& e)
+	{
+		json j{ { "id", e.id }, { "created", e.created }, { "edited", e.edited }, { "body", e.body }, { "game_date", e.gameDate },
+			{ "game_hours", e.gameHours }, { "system", e.system }, { "planet", e.planet }, { "place", e.place },
+			{ "location_id", e.locationId }, { "gps", e.gps }, { "altitude", e.altitude }, { "temperature", e.temperature },
+			{ "pressure", e.pressure }, { "gravity", e.gravity }, { "music", e.music }, { "activity", e.activity }, { "quest", e.quest },
+			{ "tags", e.tags }, { "photos", e.photos }, { "starred", e.starred } };
+		if (e.gps) j["lat"] = e.lat, j["lon"] = e.lon;
+		return j;
+	}
+	Entry FromJson(const json& j)
+	{
+		Entry e;
+		auto  s = [&](const char* k) { return j.contains(k) && j[k].is_string() ? j[k].get<std::string>() : std::string{}; };
+		e.id = s("id");
+		e.created = j.value("created", std::int64_t(0));
+		e.edited = j.value("edited", e.created);
+		e.body = s("body");
+		e.gameDate = s("game_date");
+		e.gameHours = j.value("game_hours", -1.0);
+		e.system = s("system"), e.planet = s("planet"), e.place = s("place"), e.locationId = s("location_id");
+		e.gps = j.value("gps", false);
+		e.lat = j.value("lat", 0.0), e.lon = j.value("lon", 0.0);
+		e.altitude = s("altitude"), e.temperature = s("temperature"), e.pressure = s("pressure"), e.gravity = s("gravity");
+		e.music = s("music"), e.activity = s("activity"), e.quest = s("quest");
+		if (j.contains("tags") && j["tags"].is_array()) {
+			for (const auto& t : j["tags"]) if (t.is_string()) e.tags.push_back(t.get<std::string>());
+		}
+		if (j.contains("photos") && j["photos"].is_array()) {
+			for (const auto& t : j["photos"]) if (t.is_string()) e.photos.push_back(t.get<std::string>());
+		}
+		e.starred = j.value("starred", false);
+		return e;
+	}
+
+	std::vector<Entry> g_entries;  // newest first
+	bool               g_loaded = false;  // a character's journal is loaded
+
+	bool StoreGet(const std::string& a_key, std::string& a_out)
+	{
+		std::vector<char> buf(4096);
+		int32_t           n = g_api->StoreGet(g_app, STARPHONE_STORE_CHARACTER, a_key.c_str(), buf.data(), uint32_t(buf.size()));
+		if (n < 0) return false;
+		if (std::size_t(n) >= buf.size()) {
+			buf.resize(std::size_t(n) + 1);
+			n = g_api->StoreGet(g_app, STARPHONE_STORE_CHARACTER, a_key.c_str(), buf.data(), uint32_t(buf.size()));
+			if (n < 0) return false;
+		}
+		a_out.assign(buf.data(), std::size_t(n));
+		return true;
+	}
+
+	void Load()
+	{
+		g_entries.clear();
+		g_loaded = false;
+		std::string ids;
+		// no character loaded: StoreSet fails too; a test write tells "empty journal" from "no character"
+		if (!StoreGet("ids", ids)) {
+			if (g_api->StoreSet(g_app, STARPHONE_STORE_CHARACTER, "ids", "[]") != 0) return;
+			ids = "[]";
+		}
+		g_loaded = true;
+		const json list = json::parse(ids, nullptr, false);
+		if (!list.is_array()) return;
+		for (const auto& id : list) {
+			if (!id.is_string()) continue;
+			std::string raw;
+			if (!StoreGet("e:" + id.get<std::string>(), raw)) continue;
+			const json j = json::parse(raw, nullptr, false);
+			if (j.is_object()) g_entries.push_back(FromJson(j));
+		}
+		std::sort(g_entries.begin(), g_entries.end(), [](const Entry& a, const Entry& b) { return a.created > b.created; });
+	}
+
+	void SaveIds()
+	{
+		json ids = json::array();
+		for (const auto& e : g_entries) ids.push_back(e.id);
+		g_api->StoreSet(g_app, STARPHONE_STORE_CHARACTER, "ids", ids.dump().c_str());
+	}
+	void SaveEntry(const Entry& e)
+	{
+		g_api->StoreSet(g_app, STARPHONE_STORE_CHARACTER, ("e:" + e.id).c_str(), ToJson(e).dump().c_str());
+	}
+
+	Entry* Find(const std::string& a_id)
+	{
+		for (auto& e : g_entries) {
+			if (e.id == a_id) return &e;
+		}
+		return nullptr;
+	}
+
+	// the game's state now: where, when, weather, music, a guessed activity
+	void Capture(Entry& e)
+	{
+		e.gameDate = Query("date");
+		e.gameHours = std::atof(Query("game_hours").c_str());
+		e.system = Query("system"), e.planet = Query("planet"), e.place = Query("place");
+		e.locationId = Query("location_id");
+		e.gps = Query("gps") == "1";
+		if (e.gps) e.lat = std::atof(Query("lat").c_str()), e.lon = std::atof(Query("lon").c_str());
+		e.altitude = Query("altitude");
+		e.temperature = Query("temperature"), e.pressure = Query("pressure"), e.gravity = Query("gravity");
+		e.music = Query("music_playing") == "1" ? Query("music_title") : std::string{};
+		if (e.activity.empty()) {
+			if (Query("weapon_drawn") == "1") e.activity = "combat";
+			else if (Query("sneaking") == "1") e.activity = "stealth";
+			else if (e.planet.empty()) e.activity = "pilot";
+			else e.activity = "explore";
+		}
+		if (HasFetch()) g_api->Fetch(g_app, "quests", ("quest:" + e.id).c_str());  // the tracked quest, answered later
+	}
+
+	// ---- navigation state ----
+	enum class Page
+	{
+		kHome,
+		kList,      // filtered list (day / month / place / tag / search / starred / on this day)
+		kEntry,
+		kEditor,
+		kDetails,
+		kActivity,
+		kTags,
+		kPhotos,
+		kDelete,
+	};
+	Page        g_page = Page::kHome;
+	int         g_tab = 0;  // home: 0 timeline, 1 calendar, 2 places, 3 tags
+	std::string g_entry;    // open entry id
+	Page        g_entryBack = Page::kHome;  // where Back on an entry goes (home or a list)
+	std::string g_filterKind, g_filterValue;
+	std::string g_anim;  // next page's slide
+	json        g_photoList = json::array();  // last Fetch "photos"
+	json        g_questList = json::array();  // last Fetch "quests"
+
+	// ---- editor ----
+	struct Editor
+	{
+		std::string              field;  // "body", "tag", "activity", "search"
+		std::string              text;
+		std::size_t              caret = 0;  // byte offset
+		std::string              comp;       // IME composition
+		std::vector<std::string> cand;
+		int                      candSel = -1;
+		bool                     typing = false;  // capture is on
+		bool                     line = false;    // one line: Enter finishes
+		Page                     back = Page::kEntry;
+		bool                     dirty = false;
+	};
+	Editor g_ed;
+
+	void Show();
+
+	void Go(Page a_page, const char* a_anim = "push")
+	{
+		g_page = a_page;
+		g_anim = a_anim;
+		Show();
+	}
+
+	// ---- pages ----
+	json Link(json a_text, const std::string& a_to, json a_sub = nullptr, const char* a_icon = nullptr)
+	{
+		json b{ { "link", std::move(a_text) }, { "to", a_to } };
+		if (!a_sub.is_null()) b["sub"] = std::move(a_sub);
+		if (a_icon) b["icon"] = a_icon;
+		return b;
+	}
+
+	std::string EntrySub(const Entry& e)
+	{
+		std::string sub = RealTime(e.created, false);
+		const auto  where = e.Where();
+		if (!where.empty()) sub += " · " + where;
+		if (!e.tags.empty()) {
+			sub += " ·";
+			for (const auto& t : e.tags) sub += " #" + t;
+		}
+		return sub;
+	}
+
+	json EntryLink(const Entry& e)
+	{
+		json b = Link((e.starred ? "★ " : "") + e.Title(), "open:" + e.id, EntrySub(e));
+		if (!e.photos.empty()) b["thumb"] = e.photos.front();
+		else b["icon"] = "E70B";
+		return b;
+	}
+
+	// entries grouped by month with headings
+	void ListBlocks(json& a_blocks, const std::vector<const Entry*>& a_list)
+	{
+		std::string month;
+		for (const auto* e : a_list) {
+			const auto m = MonthKey(e->created);
+			if (m != month) {
+				month = m;
+				a_blocks.push_back({ { "h", MonthTitle(m) } });
+			}
+			a_blocks.push_back(EntryLink(*e));
+		}
+	}
+
+	int Streak()  // days in a row with an entry, ending today or yesterday
+	{
+		std::set<std::int64_t> days;
+		for (const auto& e : g_entries) days.insert(DayNumber(e.created));
+		std::int64_t d = DayNumber(NowMs());
+		if (!days.count(d)) --d;
+		int n = 0;
+		while (days.count(d)) ++n, --d;
+		return n;
+	}
+
+	json HomePage()
+	{
+		json blocks = json::array();
+		blocks.push_back({ { "choice", { T("时间线", "Timeline"), T("日历", "Calendar"), T("地点", "Places"), T("标签", "Tags") } }, { "to", "tab:{i}" },
+			{ "selected", g_tab }, { "tabs", true } });
+		if (!g_loaded) {
+			blocks.push_back({ { "p", T("载入存档后才能写日记：日记跟着角色走。", "Load a save first: the journal belongs to a character.") } });
+			return { { "id", "home" }, { "title", T("星记", "StarNote") }, { "blocks", blocks } };
+		}
+		if (g_tab == 0) {
+			blocks.push_back(Link(T("写新日记", "New entry"), "new", T("记下此刻的地点、时间、天气和音乐", "Saves where, when, the weather and the music"), "E710"));
+			blocks.push_back(Link(T("搜索", "Search"), "search", nullptr, "E721"));
+			// on this day: the same calendar day in earlier years / months
+			const auto now = Local(NowMs());
+			std::vector<const Entry*> otd;
+			for (const auto& e : g_entries) {
+				const auto t = Local(e.created);
+				if (t.tm_mday == now.tm_mday && (t.tm_mon != now.tm_mon || t.tm_year != now.tm_year) && DayKey(e.created) != DayKey(NowMs())) otd.push_back(&e);
+			}
+			if (!otd.empty()) blocks.push_back(Link(T("那年今日", "On this day"), "filter:otd:", json(std::to_string(otd.size()) + L(" 篇", " entries")), "E81C"));
+			if (g_entries.empty()) {
+				blocks.push_back({ { "note", T("还没有日记。写下第一篇吧。", "No entries yet. Write the first one.") } });
+			} else {
+				std::vector<const Entry*> all;
+				for (const auto& e : g_entries) all.push_back(&e);
+				ListBlocks(blocks, all);
+			}
+		} else if (g_tab == 1) {
+			// the last 30 days as a chart, totals, then months
+			std::map<std::int64_t, int> perDay;
+			for (const auto& e : g_entries) ++perDay[DayNumber(e.created)];
+			const std::int64_t today = DayNumber(NowMs());
+			json               series = json::array();
+			for (std::int64_t d = today - 29; d <= today; ++d) series.push_back(perDay.count(d) ? perDay[d] : 0);
+			blocks.push_back({ { "chart", series }, { "title", T("最近 30 天", "Last 30 days") } });
+			int thisMonth = 0;
+			for (const auto& e : g_entries) thisMonth += MonthKey(e.created) == MonthKey(NowMs());
+			blocks.push_back({ { "kv", { T("日记", "Entries"), std::to_string(g_entries.size()) } } });
+			blocks.push_back({ { "kv", { T("本月", "This month"), std::to_string(thisMonth) } } });
+			blocks.push_back({ { "kv", { T("连续天数", "Day streak"), std::to_string(Streak()) } } });
+			blocks.push_back({ { "kv", { T("写过的天数", "Days written"), std::to_string(perDay.size()) } } });
+			int starred = 0;
+			for (const auto& e : g_entries) starred += e.starred;
+			if (starred) blocks.push_back(Link(T("收藏", "Starred"), "filter:star:", json(std::to_string(starred)), "E734"));
+			std::map<std::string, std::map<std::string, int>, std::greater<>> months;  // month -> day -> count
+			for (const auto& e : g_entries) ++months[MonthKey(e.created)][DayKey(e.created)];
+			for (const auto& [m, days] : months) {
+				blocks.push_back({ { "h", MonthTitle(m) } });
+				for (auto it = days.rbegin(); it != days.rend(); ++it) {
+					const auto& [day, n] = *it;
+					std::int64_t ms = 0;
+					for (const auto& e : g_entries) {
+						if (DayKey(e.created) == day) {
+							ms = e.created;
+							break;
+						}
+					}
+					blocks.push_back(Link(RealTime(ms, false), "filter:day:" + day, json(std::to_string(n) + L(" 篇", " entries")), "E787"));
+				}
+			}
+		} else if (g_tab == 2) {
+			// places: planets with their places, and a map of the entries on the current planet
+			const std::string here = Query("planet");
+			json              points = json::array();
+			for (const auto& e : g_entries) {
+				if (e.gps && !here.empty() && e.planet == here && points.size() < 64) {
+					points.push_back({ (e.lon + 180.0) / 360.0, (90.0 - e.lat) / 180.0, e.Title() });
+				}
+			}
+			if (!points.empty()) blocks.push_back({ { "map", points }, { "title", here } });
+			std::map<std::string, std::map<std::string, int>> planets;
+			for (const auto& e : g_entries) ++planets[e.planet.empty() ? (e.system.empty() ? L("太空", "Space") : e.system) : e.planet][e.place];
+			for (const auto& [planet, places] : planets) {
+				int total = 0;
+				for (const auto& [_, n] : places) total += n;
+				blocks.push_back(Link(planet, "filter:planet:" + planet, json(std::to_string(total) + L(" 篇", " entries")), "E909"));
+				for (const auto& [place, n] : places) {
+					if (place.empty() || place == planet) continue;
+					blocks.push_back(Link("   " + place, "filter:place:" + place, json(std::to_string(n) + L(" 篇", " entries"))));
+				}
+			}
+			if (planets.empty()) blocks.push_back({ { "note", T("还没有地点。", "No places yet.") } });
+		} else {
+			std::map<std::string, int> tags, acts;
+			for (const auto& e : g_entries) {
+				for (const auto& t : e.tags) ++tags[t];
+				if (!e.activity.empty()) ++acts[e.activity];
+			}
+			blocks.push_back({ { "h", T("标签", "Tags") } });
+			for (const auto& [t, n] : tags) blocks.push_back(Link("#" + t, "filter:tag:" + t, json(std::to_string(n)), "E8EC"));
+			if (tags.empty()) blocks.push_back({ { "note", T("还没有标签。在日记的“详情”里添加。", "No tags yet. Add them in an entry's details.") } });
+			blocks.push_back({ { "h", T("活动", "Activities") } });
+			for (const auto& [a, n] : acts) blocks.push_back(Link(ActivityName(a), "filter:act:" + a, json(std::to_string(n))));
+		}
+		return { { "id", "home" }, { "title", T("星记", "StarNote") }, { "blocks", blocks } };
+	}
+
+	bool Matches(const Entry& e)
+	{
+		const auto& k = g_filterKind;
+		const auto& v = g_filterValue;
+		if (k == "day") return DayKey(e.created) == v;
+		if (k == "planet") return e.planet == v || (e.planet.empty() && (e.system == v || v == L("太空", "Space")));
+		if (k == "place") return e.place == v;
+		if (k == "tag") return std::find(e.tags.begin(), e.tags.end(), v) != e.tags.end();
+		if (k == "act") return e.activity == v;
+		if (k == "star") return e.starred;
+		if (k == "otd") {
+			const auto t = Local(e.created), now = Local(NowMs());
+			return t.tm_mday == now.tm_mday && DayKey(e.created) != DayKey(NowMs());
+		}
+		if (k == "search") {
+			if (v.empty()) return false;
+			auto lower = [](std::string s) {
+				for (auto& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+				return s;
+			};
+			const auto q = lower(v);
+			std::string hay = Plain(e.body) + " " + e.Where() + " " + e.system + " " + e.music + " " + ActivityName(e.activity) + " " + e.quest;
+			for (const auto& t : e.tags) hay += " #" + t;
+			return lower(hay).find(q) != std::string::npos;
+		}
+		return false;
+	}
+
+	json ListPage()
+	{
+		std::string title;
+		const auto& k = g_filterKind;
+		if (k == "day") title = g_filterValue;
+		else if (k == "tag") title = "#" + g_filterValue;
+		else if (k == "act") title = ActivityName(g_filterValue);
+		else if (k == "star") title = L("收藏", "Starred");
+		else if (k == "otd") title = L("那年今日", "On this day");
+		else if (k == "search") title = L("搜索：", "Search: ") + g_filterValue;
+		else title = g_filterValue;
+		json blocks = json::array();
+		if (k == "search") blocks.push_back(Link(T("重新搜索", "Search again"), "search", nullptr, "E721"));
+		std::vector<const Entry*> list;
+		for (const auto& e : g_entries) {
+			if (Matches(e)) list.push_back(&e);
+		}
+		if (list.empty()) blocks.push_back({ { "note", T("没有日记。", "No entries.") } });
+		ListBlocks(blocks, list);
+		return { { "id", "list:" + k + ":" + g_filterValue }, { "title", title }, { "back", "home" }, { "blocks", blocks } };
+	}
+
+	std::string Weather(const Entry& e)
+	{
+		std::string s;
+		if (!e.temperature.empty()) s += e.temperature + " °C";
+		if (!e.pressure.empty()) s += (s.empty() ? "" : " · ") + (std::atof(e.pressure.c_str()) > 0.01 ? e.pressure + " atm" : L("无大气", "no atmosphere"));
+		if (!e.gravity.empty()) s += (s.empty() ? "" : " · ") + e.gravity + " g";
+		return s;
+	}
+
+	json EntryPage()
+	{
+		const Entry* e = Find(g_entry);
+		if (!e) return HomePage();
+		json blocks = json::array();
+		for (const auto& p : e->photos) blocks.push_back({ { "img", p } });
+		blocks.push_back({ { "rich", e->body.empty() ? std::string("**") + L("（空白）", "(empty)") + "**" : e->body } });
+		blocks.push_back({ { "hr", true } });
+		auto kv = [&](json a_label, const std::string& a_value) {
+			if (!a_value.empty()) blocks.push_back({ { "kv", { std::move(a_label), a_value } } });
+		};
+		kv(T("现实时间", "Real time"), RealTime(e->created));
+		kv(T("游戏时间", "Game time"), e->gameDate);
+		kv(T("地点", "Place"), e->Where());
+		kv(T("星系", "System"), e->system);
+		if (e->gps) {
+			char buf[64];
+			std::snprintf(buf, sizeof(buf), "%.4f°%c %.4f°%c", std::abs(e->lat), e->lat >= 0 ? 'N' : 'S', std::abs(e->lon), e->lon >= 0 ? 'E' : 'W');
+			kv(T("坐标", "Coordinates"), buf);
+		}
+		if (!e->altitude.empty()) kv(T("海拔（地表相对）", "Altitude (local)"), e->altitude + " m");
+		kv(T("天气", "Weather"), Weather(*e));
+		kv(T("音乐", "Music"), e->music.empty() ? std::string{} : "♪ " + e->music);
+		kv(T("活动", "Activity"), ActivityName(e->activity));
+		kv(T("任务", "Quest"), e->quest);
+		if (!e->tags.empty()) {
+			std::string t;
+			for (const auto& x : e->tags) t += (t.empty() ? "#" : " #") + x;
+			kv(T("标签", "Tags"), t);
+		}
+		if (e->edited > e->created + 60000) kv(T("最后编辑", "Edited"), RealTime(e->edited));
+		blocks.push_back({ { "hr", true } });
+		blocks.push_back(Link(T("编辑正文", "Edit text"), "edit", nullptr, "E70F"));
+		blocks.push_back(Link(T("详情：活动、标签、照片", "Details: activity, tags, photos"), "details", nullptr, "E946"));
+		blocks.push_back({ { "toggle", T("收藏", "Starred") }, { "to", "star:{on}" }, { "on", e->starred } });
+		blocks.push_back(Link(T("删除这篇日记", "Delete this entry"), "delete", nullptr, "E74D"));
+		return { { "id", "entry:" + e->id }, { "title", e->Title() }, { "back", "up" }, { "blocks", blocks } };
+	}
+
+	json DetailsPage()
+	{
+		const Entry* e = Find(g_entry);
+		if (!e) return HomePage();
+		json blocks = json::array();
+		blocks.push_back(Link(T("活动", "Activity"), "activity", json(e->activity.empty() ? L("未设置", "not set") : ActivityName(e->activity)), "E7C3"));
+		std::string tags;
+		for (const auto& x : e->tags) tags += (tags.empty() ? "#" : " #") + x;
+		blocks.push_back(Link(T("标签", "Tags"), "tags", json(tags.empty() ? L("无", "none") : tags), "E8EC"));
+		blocks.push_back(Link(T("照片", "Photos"), "photos", json(std::to_string(e->photos.size()) + L(" 张", " photos")), "E91B"));
+		blocks.push_back(Link(T("用此刻的状态更新", "Update to now"), "recapture",
+			T("地点、游戏时间、天气、海拔和音乐换成现在的", "Place, game time, weather, altitude and music from now"), "E72C"));
+		return { { "id", "details:" + e->id }, { "title", T("详情", "Details") }, { "back", "entry" }, { "blocks", blocks } };
+	}
+
+	json ActivityPage()
+	{
+		const Entry* e = Find(g_entry);
+		if (!e) return HomePage();
+		json blocks = json::array();
+		for (const auto& a : kActivities) {
+			json b = Link(T(a.zh, a.en), std::string("act:") + a.key, e->activity == a.key ? json(L("当前", "current")) : json(nullptr), a.icon);
+			blocks.push_back(b);
+		}
+		blocks.push_back(Link(T("自己写…", "Your own…"), "act-custom", nullptr, "E70F"));
+		// the tracked quests (Fetch "quests")
+		bool any = false;
+		for (const auto& q : g_questList) {
+			if (!q.is_object() || !q.value("tracked", false)) continue;
+			if (!any) blocks.push_back({ { "h", T("追踪中的任务", "Tracked quests") } }), any = true;
+			const auto name = q.value("name", std::string{});
+			blocks.push_back(Link(name, "quest:" + name, e->quest == name ? json(L("当前", "current")) : json(nullptr), "E7C3"));
+		}
+		if (!e->quest.empty()) blocks.push_back(Link(T("清除任务", "Clear quest"), "quest:", nullptr, "E711"));
+		return { { "id", "activity:" + e->id }, { "title", T("活动", "Activity") }, { "back", "details" }, { "blocks", blocks } };
+	}
+
+	json TagsPage()
+	{
+		const Entry* e = Find(g_entry);
+		if (!e) return HomePage();
+		json                  blocks = json::array();
+		std::set<std::string> all(e->tags.begin(), e->tags.end());
+		for (const auto& x : g_entries) all.insert(x.tags.begin(), x.tags.end());
+		blocks.push_back(Link(T("新标签…", "New tag…"), "tag-new", nullptr, "E710"));
+		for (const auto& t : all) {
+			const bool on = std::find(e->tags.begin(), e->tags.end(), t) != e->tags.end();
+			blocks.push_back({ { "toggle", "#" + t }, { "to", "tag:{on}:" + t }, { "on", on } });
+		}
+		return { { "id", "tags:" + e->id }, { "title", T("标签", "Tags") }, { "back", "details" }, { "blocks", blocks } };
+	}
+
+	json PhotosPage()
+	{
+		const Entry* e = Find(g_entry);
+		if (!e) return HomePage();
+		json blocks = json::array();
+		blocks.push_back({ { "note", T("Enter 添加或移除。最新的在前。", "Enter adds or removes. Newest first.") } });
+		int n = 0;
+		for (auto it = g_photoList.rbegin(); it != g_photoList.rend() && n < 40; ++it) {
+			if (!it->is_object() || !(*it).contains("path")) continue;
+			const auto path = (*it)["path"].get<std::string>();
+			const bool on = std::find(e->photos.begin(), e->photos.end(), path) != e->photos.end();
+			std::string sub = it->value("place", std::string{});
+			const auto  date = it->value("date", std::string{});
+			if (!date.empty()) sub += (sub.empty() ? "" : " · ") + date;
+			json b = Link((on ? "✓ " : "") + (sub.empty() ? L("照片", "Photo") : sub), "photo:" + std::to_string(n), json(on ? L("已添加", "added") : L("未添加", "not added")));
+			b["thumb"] = path;
+			blocks.push_back(b);
+			++n;
+		}
+		if (!n) blocks.push_back({ { "note", T("没有照片。用手机相机或拍照模式拍一张。", "No photos. Take one with the phone camera or photo mode.") } });
+		return { { "id", "photos:" + e->id }, { "title", T("照片", "Photos") }, { "back", "details" }, { "blocks", blocks } };
+	}
+
+	// the editor's text with the caret, the IME's unfinished text and its candidates
+	std::string EditorMarkup()
+	{
+		const auto& t = g_ed.text;
+		std::size_t at = std::min(g_ed.caret, t.size());
+		std::string before = t.substr(0, at), after = t.substr(at);
+		if (!before.empty() && before.back() == '\\') {  // an escaping backslash must not take the caret
+			before.pop_back();
+			after = "\\" + after;
+		}
+		std::string mid;
+		if (!g_ed.comp.empty()) mid += "{#F3C63E}__" + Escape(g_ed.comp) + "__{/}";
+		mid += g_ed.typing ? "{|}" : "";
+		std::string out = before + mid;
+		// candidates: a dim line after the caret's line
+		std::string rest = after;
+		if (!g_ed.cand.empty()) {
+			const auto nl = after.find('\n');
+			const auto lineEnd = nl == std::string::npos ? after.size() : nl;
+			std::string list = "{#8A96A3}";
+			for (std::size_t i = 0; i < g_ed.cand.size() && i < 9; ++i) {
+				const bool sel = int(i) == g_ed.candSel;
+				list += (i ? "  " : "") + std::to_string(i + 1) + "." + (sel ? "==" + Escape(g_ed.cand[i]) + "==" : Escape(g_ed.cand[i]));
+			}
+			list += "{/}";
+			rest = after.substr(0, lineEnd) + "\n" + list + after.substr(lineEnd);
+		}
+		return out + rest;
+	}
+
+	json EditorPage()
+	{
+		json blocks = json::array();
+		json prompts;
+		std::string title;
+		if (g_ed.field == "body") title = L("写日记", "Write");
+		else if (g_ed.field == "tag") title = L("新标签", "New tag");
+		else if (g_ed.field == "activity") title = L("活动", "Activity");
+		else title = L("搜索", "Search");
+		if (!HasCapture()) {
+			blocks.push_back({ { "p", T("需要更新 StarPhone Pro Max：这个版本还不能用实体键盘打字。", "Update StarPhone Pro Max: this version cannot type with the real keyboard yet.") } });
+		} else if (!g_ed.typing) {
+			blocks.push_back({ { "note", T("正在连接键盘…", "Connecting the keyboard…") } });
+		}
+		if (g_ed.line) {
+			blocks.push_back({ { "rich", "## " + EditorMarkup() } });
+			prompts = json::array({ json::array({ "Enter", T("确定", "OK") }), json::array({ "Esc", T("取消", "Cancel") }) });
+		} else {
+			blocks.push_back({ { "rich", EditorMarkup() } });
+			blocks.push_back({ { "hr", true } });
+			blocks.push_back({ { "note", T("Ctrl+B 粗体 · Ctrl+U 下划线 · Ctrl+D 删除线 · Ctrl+H 高亮 · Ctrl+1 / 2 标题 · Ctrl+L 列表 · Ctrl+T 待办 · Ctrl+Q 引用 · Ctrl+Enter 勾选",
+				"Ctrl+B bold · Ctrl+U underline · Ctrl+D strike · Ctrl+H highlight · Ctrl+1 / 2 heading · Ctrl+L list · Ctrl+T to-do · Ctrl+Q quote · Ctrl+Enter check") } });
+			prompts = json::array({ json::array({ "Esc", T("完成", "Done") }), json::array({ "Ctrl+B", T("粗体", "Bold") }), json::array({ "Ctrl+L", T("列表", "List") }) });
+		}
+		return { { "id", "editor:" + g_ed.field }, { "title", title }, { "back", "ed:done" }, { "prompts", prompts }, { "blocks", blocks } };
+	}
+
+	json DeletePage()
+	{
+		return HomePage();  // never shown: deleting goes through a dialog
+	}
+
+	void Show()
+	{
+		json page;
+		switch (g_page) {
+		case Page::kHome: page = HomePage(); break;
+		case Page::kList: page = ListPage(); break;
+		case Page::kEntry: page = EntryPage(); break;
+		case Page::kEditor: page = EditorPage(); break;
+		case Page::kDetails: page = DetailsPage(); break;
+		case Page::kActivity: page = ActivityPage(); break;
+		case Page::kTags: page = TagsPage(); break;
+		case Page::kPhotos: page = PhotosPage(); break;
+		case Page::kDelete: page = DeletePage(); break;
+		}
+		if (!g_anim.empty()) page["anim"] = g_anim;
+		g_anim.clear();
+		g_api->SetPage(g_app, page.dump().c_str());
+	}
+
+	void UpdateWidget()
+	{
+		if (!g_api || g_api->size < offsetof(StarPhoneAPI, SetWidget) + sizeof(void*)) return;
+		const int streak = g_loaded ? Streak() : 0;
+		g_api->SetWidget(g_app, streak >= 2 ? (L("连续写了 ", "") + std::to_string(streak) + L(" 天", "-day streak")).c_str() : "");
+	}
+
+	// ---- editor actions ----
+	void OpenEditor(const std::string& a_field, std::string a_text, bool a_line, Page a_back)
+	{
+		g_ed = {};
+		g_ed.field = a_field;
+		g_ed.text = std::move(a_text);
+		g_ed.caret = g_ed.text.size();
+		g_ed.line = a_line;
+		g_ed.back = a_back;
+		Go(Page::kEditor);
+		if (HasCapture()) g_api->TextCapture(g_app, 1);  // STARPHONE_EVENT_CAPTURE says when it is on
+	}
+
+	void SaveBody()
+	{
+		if (Entry* e = Find(g_entry)) {
+			if (e->body != g_ed.text) {
+				e->body = g_ed.text;
+				e->edited = NowMs();
+				SaveEntry(*e);
+			}
+		}
+		g_ed.dirty = false;
+	}
+
+	void FinishEditor(bool a_ok)
+	{
+		if (HasCapture()) g_api->TextCapture(g_app, 0);  // also a request that has not started yet
+		g_ed.typing = false;
+		g_api->SetTimer(g_app, "autosave", 0, 0);
+		std::string value = g_ed.text;
+		while (!value.empty() && (value.back() == ' ' || value.back() == '\n')) value.pop_back();
+		Page next = g_ed.back;
+		if (g_ed.field == "body") {
+			SaveBody();
+			// an empty new entry is not kept
+			if (Entry* e = Find(g_entry); e && Plain(e->body).find_first_not_of(" \n") == std::string::npos && e->photos.empty()) {
+				g_api->StoreSet(g_app, STARPHONE_STORE_CHARACTER, ("e:" + e->id).c_str(), nullptr);
+				std::erase_if(g_entries, [&](const Entry& x) { return x.id == g_entry; });
+				SaveIds();
+				next = Page::kHome;
+			}
+		} else if (a_ok && !value.empty()) {
+			const auto plain = Plain(value);
+			if (g_ed.field == "tag") {
+				if (Entry* e = Find(g_entry); e && std::find(e->tags.begin(), e->tags.end(), plain) == e->tags.end()) {
+					e->tags.push_back(plain);
+					SaveEntry(*e);
+				}
+			} else if (g_ed.field == "activity") {
+				if (Entry* e = Find(g_entry)) {
+					e->activity = plain;
+					SaveEntry(*e);
+				}
+			} else if (g_ed.field == "search") {
+				g_filterKind = "search";
+				g_filterValue = plain;
+				next = Page::kList;
+			}
+		}
+		UpdateWidget();
+		Go(next, "pop");
+	}
+
+	std::size_t LineStart(std::size_t a_i)
+	{
+		const auto p = g_ed.text.rfind('\n', a_i == 0 ? std::string::npos : a_i - 1);
+		return a_i == 0 || p == std::string::npos ? 0 : p + 1;
+	}
+	std::size_t LineEnd(std::size_t a_i)
+	{
+		const auto p = g_ed.text.find('\n', a_i);
+		return p == std::string::npos ? g_ed.text.size() : p;
+	}
+
+	void Insert(const std::string& a_s)
+	{
+		g_ed.text.insert(g_ed.caret, a_s);
+		g_ed.caret += a_s.size();
+		g_ed.dirty = true;
+	}
+
+	// a line marker on / off for the caret's line ("# ", "- ", ...); other markers are replaced
+	void ToggleLine(const char* a_prefix)
+	{
+		const std::size_t s = LineStart(g_ed.caret);
+		const std::string line = g_ed.text.substr(s, LineEnd(s) - s);
+		std::size_t       old = 0;
+		for (const char* p : { "## ", "# ", "- ", "> ", "[ ] ", "[x] ", "[X] " }) {
+			if (line.rfind(p, 0) == 0) {
+				old = std::char_traits<char>::length(p);
+				break;
+			}
+		}
+		const bool same = old && line.compare(0, old, a_prefix) == 0;
+		g_ed.text.erase(s, old);
+		std::size_t caret = g_ed.caret >= s + old ? g_ed.caret - old : s;
+		if (!same) {
+			g_ed.text.insert(s, a_prefix);
+			caret += std::char_traits<char>::length(a_prefix);
+		}
+		g_ed.caret = caret;
+		g_ed.dirty = true;
+	}
+
+	void Wrap(const char* a_mark)  // a pair of inline markers with the caret between them
+	{
+		const std::string m = a_mark;
+		Insert(m + m);
+		g_ed.caret -= m.size();
+	}
+
+	void EditKey(int a_vk, int a_mods)
+	{
+		auto&      t = g_ed.text;
+		const bool ctrl = a_mods & STARPHONE_MOD_CTRL;
+		if (a_vk == STARPHONE_VK_ESCAPE) return FinishEditor(!g_ed.line);  // a one-line field: Esc cancels
+		if (ctrl) {
+			if (g_ed.line && a_vk != 'S') return;
+			switch (a_vk) {
+			case 'B': Wrap("**"); break;
+			case 'U': Wrap("__"); break;
+			case 'D': Wrap("~~"); break;
+			case 'H': Wrap("=="); break;
+			case '1': ToggleLine("# "); break;
+			case '2': ToggleLine("## "); break;
+			case 'L': ToggleLine("- "); break;
+			case 'T': ToggleLine("[ ] "); break;
+			case 'Q': ToggleLine("> "); break;
+			case 'S': return FinishEditor(true);
+			case STARPHONE_VK_RETURN: {  // tick / untick a to-do
+				const std::size_t s = LineStart(g_ed.caret);
+				if (t.compare(s, 4, "[ ] ") == 0) t[s + 1] = 'x', g_ed.dirty = true;
+				else if (t.compare(s, 4, "[x] ") == 0 || t.compare(s, 4, "[X] ") == 0) t[s + 1] = ' ', g_ed.dirty = true;
+				break;
+			}
+			case STARPHONE_VK_HOME: g_ed.caret = 0; break;
+			case STARPHONE_VK_END: g_ed.caret = t.size(); break;
+			default: return;
+			}
+			Show();
+			return;
+		}
+		switch (a_vk) {
+		case STARPHONE_VK_BACK:
+			if (g_ed.caret > 0) {
+				const auto p = PrevChar(t, g_ed.caret);
+				t.erase(p, g_ed.caret - p);
+				g_ed.caret = p;
+				g_ed.dirty = true;
+			}
+			break;
+		case STARPHONE_VK_DELETE:
+			if (g_ed.caret < t.size()) t.erase(g_ed.caret, NextChar(t, g_ed.caret) - g_ed.caret), g_ed.dirty = true;
+			break;
+		case STARPHONE_VK_LEFT: g_ed.caret = PrevChar(t, g_ed.caret); break;
+		case STARPHONE_VK_RIGHT: g_ed.caret = NextChar(t, g_ed.caret); break;
+		case STARPHONE_VK_HOME: g_ed.caret = LineStart(g_ed.caret); break;
+		case STARPHONE_VK_END: g_ed.caret = LineEnd(g_ed.caret); break;
+		case STARPHONE_VK_PRIOR: g_ed.caret = 0; break;
+		case STARPHONE_VK_NEXT: g_ed.caret = t.size(); break;
+		case STARPHONE_VK_UP:
+		case STARPHONE_VK_DOWN: {
+			const std::size_t s = LineStart(g_ed.caret);
+			const int         col = Chars(t, s, g_ed.caret);
+			if (a_vk == STARPHONE_VK_UP) {
+				if (s == 0) {
+					g_ed.caret = 0;
+					break;
+				}
+				const std::size_t ps = LineStart(s - 1);
+				g_ed.caret = Advance(t, ps, col, s - 1);
+			} else {
+				const std::size_t e = LineEnd(g_ed.caret);
+				if (e >= t.size()) {
+					g_ed.caret = t.size();
+					break;
+				}
+				g_ed.caret = Advance(t, e + 1, col, LineEnd(e + 1));
+			}
+			break;
+		}
+		case STARPHONE_VK_RETURN: {
+			if (g_ed.line) return FinishEditor(true);
+			// lists go on: the same marker on the new line; Enter on an empty item ends the list
+			const std::size_t s = LineStart(g_ed.caret);
+			const std::string line = t.substr(s, LineEnd(s) - s);
+			std::string       marker;
+			for (const char* p : { "- ", "> ", "[ ] ", "[x] ", "[X] " }) {
+				if (line.rfind(p, 0) == 0) marker = p;
+			}
+			if (marker == "[x] " || marker == "[X] ") marker = "[ ] ";
+			if (!marker.empty() && line.size() == std::string(marker).size() && g_ed.caret == s + line.size()) {
+				t.erase(s, line.size());
+				g_ed.caret = s;
+				g_ed.dirty = true;
+				break;
+			}
+			Insert("\n" + marker);
+			break;
+		}
+		case STARPHONE_VK_TAB: Insert("    "); break;
+		default: return;
+		}
+		Show();
+	}
+
+	void Composed(const std::string& a_json)
+	{
+		const json j = json::parse(a_json, nullptr, false);
+		if (!j.is_object()) return;
+		g_ed.comp = j.value("text", std::string{});
+		g_ed.cand.clear();
+		if (j.contains("cand") && j["cand"].is_array()) {
+			for (const auto& c : j["cand"]) if (c.is_string()) g_ed.cand.push_back(c.get<std::string>());
+		}
+		if (g_ed.comp.empty()) g_ed.cand.clear();
+		g_ed.candSel = j.value("sel", -1);
+		Show();
+	}
+
+	// ---- events ----
+	void NewEntry()
+	{
+		Entry e;
+		e.created = e.edited = NowMs();
+		e.id = std::to_string(e.created);
+		Capture(e);
+		g_entries.insert(g_entries.begin(), e);
+		SaveEntry(e);
+		SaveIds();
+		g_entry = e.id;
+		g_entryBack = Page::kHome;
+		OpenEditor("body", "", false, Page::kEntry);
+	}
+
+	void OnLink(const std::string& to)
+	{
+		auto starts = [&](const char* p) { return to.rfind(p, 0) == 0; };
+		Entry* e = Find(g_entry);
+		if (starts("tab:")) {
+			g_tab = std::atoi(to.c_str() + 4);
+			Show();
+		} else if (to == "home") {
+			Go(Page::kHome, "pop");
+		} else if (to == "new") {
+			NewEntry();
+		} else if (to == "search") {
+			OpenEditor("search", "", true, g_page == Page::kList ? Page::kList : Page::kHome);
+		} else if (starts("filter:")) {
+			const auto rest = to.substr(7);
+			const auto colon = rest.find(':');
+			g_filterKind = rest.substr(0, colon);
+			g_filterValue = colon == std::string::npos ? std::string{} : rest.substr(colon + 1);
+			Go(Page::kList);
+		} else if (to == "up") {
+			Go(g_entryBack, "pop");
+		} else if (starts("open:")) {
+			g_entryBack = g_page == Page::kList ? Page::kList : Page::kHome;
+			g_entry = to.substr(5);
+			Go(Page::kEntry);
+		} else if (to == "entry") {
+			Go(Page::kEntry, "pop");
+		} else if (to == "edit" && e) {
+			OpenEditor("body", e->body, false, Page::kEntry);
+		} else if (to == "ed:done") {
+			FinishEditor(!g_ed.line);
+		} else if (to == "details" && e) {
+			Go(Page::kDetails, g_page == Page::kEntry ? "push" : "pop");
+		} else if (starts("star:") && e) {
+			e->starred = to.back() == '1';
+			SaveEntry(*e);
+			Show();
+		} else if (to == "delete" && e) {
+			g_api->OpenDialog(g_app, "delete", L("删除日记", "Delete entry").c_str(),
+				(L("“", "\"") + e->Title() + L("”将被永久删除。", "\" will be deleted for good.")).c_str(), L("删除", "Delete").c_str(), L("取消", "Cancel").c_str());
+		} else if (to == "activity" && e) {
+			if (HasFetch()) g_api->Fetch(g_app, "quests", "questlist");
+			Go(Page::kActivity);
+		} else if (starts("act:") && e) {
+			e->activity = to.substr(4);
+			SaveEntry(*e);
+			Go(Page::kDetails, "pop");
+		} else if (to == "act-custom" && e) {
+			OpenEditor("activity", "", true, Page::kDetails);
+		} else if (starts("quest:") && e) {
+			e->quest = to.substr(6);
+			SaveEntry(*e);
+			Go(Page::kDetails, "pop");
+		} else if (to == "tags" && e) {
+			Go(Page::kTags);
+		} else if (to == "tag-new" && e) {
+			OpenEditor("tag", "", true, Page::kTags);
+		} else if (starts("tag:") && e) {
+			const bool        on = to.size() > 4 && to[4] == '1';
+			const std::string tag = to.size() > 6 ? to.substr(6) : std::string{};
+			std::erase(e->tags, tag);
+			if (on) e->tags.push_back(tag);
+			SaveEntry(*e);
+			Show();
+		} else if (to == "photos" && e) {
+			if (HasFetch()) g_api->Fetch(g_app, "photos", "photos");
+			Go(Page::kPhotos);
+		} else if (starts("photo:") && e) {
+			// the n-th photo of the newest-first list shown
+			int idx = std::atoi(to.c_str() + 6), n = 0;
+			for (auto it = g_photoList.rbegin(); it != g_photoList.rend(); ++it) {
+				if (!it->is_object() || !it->contains("path")) continue;
+				if (n++ != idx) continue;
+				const auto path = (*it)["path"].get<std::string>();
+				const auto found = std::find(e->photos.begin(), e->photos.end(), path);
+				if (found != e->photos.end()) e->photos.erase(found);
+				else e->photos.push_back(path);
+				SaveEntry(*e);
+				break;
+			}
+			Show();
+		} else if (to == "recapture" && e) {
+			Capture(*e);
+			SaveEntry(*e);
+			g_api->Sound(g_app, "ok");
+			Go(Page::kEntry, "pop");
+		}
+	}
+
+	int32_t OnEvent(void*, const StarPhoneEvent* ev)
+	{
+		const std::string target = ev->target ? ev->target : "";
+		const std::string text = ev->text ? ev->text : "";
+		switch (ev->type) {
+		case STARPHONE_EVENT_OPEN:
+			Load();
+			UpdateWidget();
+			if (g_page == Page::kEditor && !Find(g_entry) && g_ed.field != "search") g_page = Page::kHome;
+			if (g_page == Page::kEditor && HasCapture()) g_api->TextCapture(g_app, 1);  // came back to the editor
+			if (g_page != Page::kHome && g_page != Page::kList && g_page != Page::kEditor && !Find(g_entry)) g_page = Page::kHome;
+			Show();
+			break;
+		case STARPHONE_EVENT_CLOSE:
+			if (g_page == Page::kEditor && g_ed.field == "body" && g_ed.dirty) SaveBody();  // phone put away mid-sentence
+			g_ed.typing = false;
+			g_ed.comp.clear();
+			g_ed.cand.clear();
+			break;
+		case STARPHONE_EVENT_LINK: OnLink(target); break;
+		case STARPHONE_EVENT_KEY:
+			// the controller while typing: B finishes
+			if (g_page == Page::kEditor && ev->key == STARPHONE_KEY_BACK) {
+				FinishEditor(!g_ed.line);
+				return 1;
+			}
+			return 0;
+		case STARPHONE_EVENT_LANGUAGE: Show(); break;
+		case STARPHONE_EVENT_CAPTURE:
+			g_ed.typing = ev->value == 1 && g_page == Page::kEditor;
+			if (!ev->value) g_ed.comp.clear(), g_ed.cand.clear();
+			if (g_ed.typing && g_ed.field == "body") g_api->SetTimer(g_app, "autosave", 5000, 1);
+			if (g_page == Page::kEditor) Show();
+			break;
+		case STARPHONE_EVENT_CHAR:
+			if (g_page != Page::kEditor) break;
+			if (g_ed.line) {
+				std::string one;
+				for (char c : text) if (c != '\n' && c != '\r') one += c;
+				Insert(one);
+			} else {
+				Insert(text);
+			}
+			Show();
+			break;
+		case STARPHONE_EVENT_EDITKEY:
+			if (g_page == Page::kEditor) EditKey(ev->key, ev->value);
+			break;
+		case STARPHONE_EVENT_COMPOSE:
+			if (g_page == Page::kEditor) Composed(text);
+			break;
+		case STARPHONE_EVENT_TIMER:
+			if (target == "autosave" && g_page == Page::kEditor && g_ed.field == "body" && g_ed.dirty) SaveBody();
+			break;
+		case STARPHONE_EVENT_DIALOG:
+			if (target == "delete" && ev->value == 0) {
+				g_api->StoreSet(g_app, STARPHONE_STORE_CHARACTER, ("e:" + g_entry).c_str(), nullptr);
+				std::erase_if(g_entries, [&](const Entry& x) { return x.id == g_entry; });
+				SaveIds();
+				UpdateWidget();
+				Go(Page::kHome, "pop");
+			}
+			break;
+		case STARPHONE_EVENT_FETCH: {
+			if (ev->value != 1) break;
+			const json j = json::parse(text, nullptr, false);
+			if (target == "photos" && j.is_array()) {
+				g_photoList = j;
+				if (g_page == Page::kPhotos) Show();
+			} else if (target == "questlist" && j.is_array()) {
+				g_questList = j;
+				if (g_page == Page::kActivity) Show();
+			} else if (target.rfind("quest:", 0) == 0 && j.is_array()) {
+				// a new entry's tracked quest
+				if (Entry* e = Find(target.substr(6)); e && e->quest.empty()) {
+					for (const auto& q : j) {
+						if (q.is_object() && q.value("tracked", false)) {
+							e->quest = q.value("name", std::string{});
+							SaveEntry(*e);
+							break;
+						}
+					}
+				}
+			}
+			break;
+		}
+		default: break;
+		}
+		return 0;
+	}
+
+	void OnMessage(SFSE::MessagingInterface::Message* a_msg)
+	{
+		if (!a_msg || a_msg->type != SFSE::MessagingInterface::kPostLoad) return;
+		const auto phone = REX::W32::GetModuleHandleW(L"PhoneTest.dll");
+		const auto get = phone ? reinterpret_cast<StarPhone_GetAPI_t>(REX::W32::GetProcAddress(phone, "StarPhone_GetAPI")) : nullptr;
+		g_api = get ? get(STARPHONE_API_VERSION) : nullptr;
+		if (!g_api || !HasFetch()) {
+			REX::WARN("StarPhone Pro Max not found (or too old): StarNote not added");
+			g_api = nullptr;
+			return;
+		}
+		if (!HasCapture()) REX::WARN("this StarPhone Pro Max has no TextCapture: entries cannot be typed until it is updated");
+		StarPhoneAppDesc d{};
+		d.size = sizeof(d);
+		d.id = "stevenzsc.starnote";
+		d.name_zh = "星记";
+		d.name_en = "StarNote";
+		d.icon = 0xE70B;  // QuickNote
+		d.drain = 0.05f;
+		d.on_event = OnEvent;
+		g_app = g_api->RegisterApp(&d);
+		REX::INFO("StarNote registered with the phone as app {}", g_app);
+		if (g_app >= 0) {
+			g_api->SetName(g_app, "ru", "Дневник");
+			g_api->SetName(g_app, "ja", "星記");
+			Show();
+		}
+	}
+}
+
+SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
+{
+	SFSE::Init(a_sfse);
+	if (const auto* msg = SFSE::GetMessagingInterface(); !msg || !msg->RegisterListener(OnMessage)) {
+		REX::ERROR("could not register for SFSE messages");
+	}
+	return true;
+}

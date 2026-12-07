@@ -1,0 +1,39 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: setup xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: "latest"
+
+      - name: config
+        run: xmake config -y --mode=releasedbg --toolchain=msvc
+
+      - name: build
+        run: xmake build -y -vD
+
+      - name: collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Get-ChildItem build -Recurse -Include StarNote.dll,StarNote.pdb | Copy-Item -Destination out
+          Get-ChildItem out
+
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: StarNote
+          path: out/*
