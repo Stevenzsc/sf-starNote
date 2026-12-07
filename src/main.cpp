@@ -1114,8 +1114,7 @@ namespace
 		case STARPHONE_VK_DELETE: {
 			SnapCaret();
 			const std::size_t c = SkipMarksRight(g_ed.caret);
-			if (c < t.size() && t[c] == '
-') {
+			if (c < t.size() && t[c] == '\n') {
 				t.erase(c, 1 + PrefixLen(c + 1));  // joining the next line: its marker goes too
 				g_ed.dirty = true;
 			} else if (c < t.size()) {
