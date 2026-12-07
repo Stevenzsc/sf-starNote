@@ -11,10 +11,12 @@
 #include "SFSE/SFSE.h"
 
 #include "StarPhoneAPI.h"
+#include "clip.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <functional>
 #include <chrono>
@@ -439,8 +441,34 @@ namespace
 		bool                     line = false;    // one line: Enter finishes
 		Page                     back = Page::kEntry;
 		bool                     dirty = false;
+		std::size_t              anchor = std::string::npos;  // the selection's other end (Shift + moves); npos: none
 	};
 	Editor g_ed;
+
+	// the selection: anchor .. caret, either way round
+	bool        HasSel() { return g_ed.anchor != std::string::npos && g_ed.anchor != g_ed.caret && g_ed.anchor <= g_ed.text.size(); }
+	std::size_t SelStart() { return std::min(g_ed.anchor, g_ed.caret); }
+	std::size_t SelEnd() { return std::max(g_ed.anchor, g_ed.caret); }
+
+	// a position right after an escaping backslash ("\*"): nothing may stand between the two
+	bool AfterEscape(std::size_t a_p)
+	{
+		const auto& t = g_ed.text;
+		for (std::size_t i = 0; i < a_p && i < t.size();) {
+			if (t[i] == '\\') {
+				if (i + 1 == a_p) return true;
+				i = NextChar(t, i + 1);
+			} else {
+				i = NextChar(t, i);
+			}
+		}
+		return false;
+	}
+	std::size_t Bound(std::size_t a_p)  // a selection end or caret that keeps an escape whole
+	{
+		a_p = std::min(a_p, g_ed.text.size());
+		return AfterEscape(a_p) ? a_p - 1 : a_p;
+	}
 
 	void Show();
 
@@ -844,34 +872,48 @@ namespace
 		return { { "id", "photos:" + e->id }, { "title", T("照片", "Photos") }, { "back", "details" }, { "blocks", blocks } };
 	}
 
-	// the editor's text with the caret, the IME's unfinished text and its candidates
+	// the editor's text with the selection ({[} .. {]}), the caret, the IME's unfinished text and its candidates
 	std::string EditorMarkup()
 	{
 		const auto& t = g_ed.text;
-		std::size_t at = std::min(g_ed.caret, t.size());
-		std::string before = t.substr(0, at), after = t.substr(at);
-		if (!before.empty() && before.back() == '\\') {  // an escaping backslash must not take the caret
-			before.pop_back();
-			after = "\\" + after;
-		}
 		std::string mid;
 		if (!g_ed.comp.empty()) mid += "{#F3C63E}__" + Escape(g_ed.comp) + "__{/}";
 		mid += g_ed.typing ? "{|}" : "";
-		std::string out = before + mid;
+		struct Mark
+		{
+			std::size_t at;
+			std::string what;
+			bool        caret;
+		};
+		std::vector<Mark> marks;  // kept in this order at one position
+		if (HasSel()) {
+			marks.push_back({ Bound(SelStart()), "{[}", false });
+			marks.push_back({ Bound(SelEnd()), "{]}", false });
+		}
+		marks.push_back({ Bound(g_ed.caret), mid, true });
+		std::stable_sort(marks.begin(), marks.end(), [](const Mark& a, const Mark& b) { return a.at < b.at; });
+		std::string out;
+		std::size_t from = 0, caretOut = 0;
+		for (const auto& m : marks) {
+			out += t.substr(from, m.at - from);
+			out += m.what;
+			from = m.at;
+			if (m.caret) caretOut = out.size();
+		}
+		out += t.substr(from);
 		// candidates: a dim line after the caret's line
-		std::string rest = after;
 		if (!g_ed.cand.empty()) {
-			const auto nl = after.find('\n');
-			const auto lineEnd = nl == std::string::npos ? after.size() : nl;
+			const auto nl = out.find('\n', caretOut);
+			const auto lineEnd = nl == std::string::npos ? out.size() : nl;
 			std::string list = "{#8A96A3}";
 			for (std::size_t i = 0; i < g_ed.cand.size() && i < 9; ++i) {
 				const bool sel = int(i) == g_ed.candSel;
 				list += (i ? "  " : "") + std::to_string(i + 1) + "." + (sel ? "==" + Escape(g_ed.cand[i]) + "==" : Escape(g_ed.cand[i]));
 			}
 			list += "{/}";
-			rest = after.substr(0, lineEnd) + "\n" + list + after.substr(lineEnd);
+			out.insert(lineEnd, "\n" + list);
 		}
-		return out + rest;
+		return out;
 	}
 
 	json EditorPage()
@@ -902,8 +944,8 @@ namespace
 			blocks.push_back({ { "rich", EditorMarkup() } });
 			blocks.push_back({ { "hr", true } });
 			if (g_prefs.hints) {
-				blocks.push_back({ { "note", T("Ctrl+B 粗体 · Ctrl+U 下划线 · Ctrl+D 删除线 · Ctrl+H 高亮 · Ctrl+1 / 2 标题 · Ctrl+L 列表 · Ctrl+T 待办 · Ctrl+Q 引用 · Ctrl+Enter 勾选 · Ctrl+P 拍照 · Ctrl+E 活动、地点、音乐、标签、照片",
-					"Ctrl+B bold · Ctrl+U underline · Ctrl+D strike · Ctrl+H highlight · Ctrl+1 / 2 heading · Ctrl+L list · Ctrl+T to-do · Ctrl+Q quote · Ctrl+Enter check · Ctrl+P photo · Ctrl+E activity, place, music, tags, photos") } });
+				blocks.push_back({ { "note", T("Ctrl+B 粗体 · Ctrl+U 下划线 · Ctrl+D 删除线 · Ctrl+H 高亮 · Ctrl+1 / 2 标题 · Ctrl+L 列表 · Ctrl+T 待办 · Ctrl+Q 引用 · Ctrl+Enter 勾选 · Ctrl+P 拍照 · Ctrl+E 活动、地点、音乐、标签、照片 · Shift+方向键 选择 · Ctrl+A 全选 · Ctrl+C / X / V 复制 / 剪切 / 粘贴 · Ctrl+Z 撤销 · Ctrl+Y 重做",
+					"Ctrl+B bold · Ctrl+U underline · Ctrl+D strike · Ctrl+H highlight · Ctrl+1 / 2 heading · Ctrl+L list · Ctrl+T to-do · Ctrl+Q quote · Ctrl+Enter check · Ctrl+P photo · Ctrl+E activity, place, music, tags, photos · Shift+arrows select · Ctrl+A select all · Ctrl+C / X / V copy / cut / paste · Ctrl+Z undo · Ctrl+Y redo") } });
 			}
 			prompts = json::array({ json::array({ "Esc", T("完成", "Done") }), json::array({ "Ctrl+B", T("粗体", "Bold") }), json::array({ "Ctrl+E", T("详情", "Details") }) });
 		}
@@ -962,8 +1004,20 @@ namespace
 	}
 
 	// ---- editor actions ----
+	struct Snap  // one undo step: the text before it, with its caret and selection
+	{
+		std::string text;
+		std::size_t caret = 0, anchor = std::string::npos;
+	};
+	std::vector<Snap> g_undo, g_redo;
+	int               g_lastKind = 0;  // the last change: 1 typing, 2 deleting one character (runs of them are one step)
+	bool              g_keepHistory = false;  // back to writing the same entry (after Ctrl+E / Ctrl+P): undo goes on
+
 	void OpenEditor(const std::string& a_field, std::string a_text, bool a_line, Page a_back)
 	{
+		if (!g_keepHistory) g_undo.clear(), g_redo.clear();
+		g_keepHistory = false;
+		g_lastKind = 0;
 		g_ed = {};
 		g_ed.field = a_field;
 		g_ed.text = std::move(a_text);
@@ -1063,6 +1117,7 @@ namespace
 			}
 		}
 		const bool same = old && line.compare(0, old, a_prefix) == 0;
+		g_ed.anchor = std::string::npos;
 		g_ed.text.erase(s, old);
 		std::size_t caret = g_ed.caret >= s + old ? g_ed.caret - old : s;
 		if (!same) {
@@ -1151,6 +1206,146 @@ namespace
 		}
 	}
 
+	// ---- selection, clipboard, undo ----
+	constexpr const char* kMarks[] = { "**", "__", "~~", "==" };
+
+	// how many inline markers of each kind (kMarks order) start in [a_from, a_to): an odd count toggles that style
+	std::array<int, 4> MarkCounts(std::size_t a_from, std::size_t a_to)
+	{
+		std::array<int, 4> n{};
+		const auto&        t = g_ed.text;
+		for (std::size_t i = 0; i < a_to && i < t.size();) {
+			if (t[i] == '\\') {
+				i = NextChar(t, i + 1);
+				continue;
+			}
+			bool mark = false;
+			for (int k = 0; k < 4; ++k) {
+				if (t.compare(i, 2, kMarks[k]) == 0) {
+					if (i >= a_from) ++n[std::size_t(k)];
+					mark = true;
+					break;
+				}
+			}
+			i = mark ? i + 2 : NextChar(t, i);
+		}
+		return n;
+	}
+
+	// the selection as markup that stands on its own: styles open at its start are opened, the ones left open closed
+	std::string SelMarkup()
+	{
+		const std::size_t s = Bound(SelStart()), e = Bound(SelEnd());
+		const auto        before = MarkCounts(0, s), inside = MarkCounts(s, e);
+		std::string       open, close;
+		for (std::size_t k = 0; k < 4; ++k) {
+			if (before[k] % 2) open += kMarks[k];
+			if ((before[k] + inside[k]) % 2) close += kMarks[k];
+		}
+		return open + g_ed.text.substr(s, e - s) + close;
+	}
+
+	// the selection goes; a style marker in it that opened or closed a style outside it stays, so the rest keeps its look
+	void DeleteSel()
+	{
+		if (!HasSel()) {
+			g_ed.anchor = std::string::npos;
+			return;
+		}
+		const std::size_t s = Bound(SelStart()), e = Bound(SelEnd());
+		const auto        inside = MarkCounts(s, e);
+		std::string       keep;
+		for (std::size_t k = 0; k < 4; ++k) {
+			if (inside[k] % 2) keep += kMarks[k];
+		}
+		g_ed.text.replace(s, e - s, keep);
+		g_ed.caret = s;
+		g_ed.anchor = std::string::npos;
+		g_ed.dirty = true;
+		DropEmptyPairs();
+	}
+
+	std::string g_clipMarkup, g_clipPlain;  // the last copy: pasted back with its styles while the clipboard still has it
+
+	void CopySel()
+	{
+		if (!HasSel()) return;
+		g_clipMarkup = SelMarkup();
+		g_clipPlain = Plain(g_clipMarkup);
+		Clip::Set(g_clipPlain);
+	}
+
+	void Paste()
+	{
+		std::string clean;
+		for (const char c : Clip::Get()) {
+			if (c == '\r') continue;
+			if (c == '\t') clean += "    ";
+			else clean += c;
+		}
+		if (clean.empty()) return;
+		// copied here: pasted with its styles; text from elsewhere is plain (markup characters escaped)
+		std::string ins = clean == g_clipPlain && !g_clipMarkup.empty() ? g_clipMarkup : Escape(clean);
+		if (g_ed.line) std::replace(ins.begin(), ins.end(), '\n', ' ');
+		if (ins.size() > 32768) ins.resize(PrevChar(ins, 32768));
+		DeleteSel();
+		g_ed.text.insert(g_ed.caret, ins);
+		g_ed.caret += ins.size();
+		g_ed.dirty = true;
+		DropEmptyPairs();
+	}
+
+	void SelectAll()
+	{
+		g_ed.anchor = 0;
+		g_ed.caret = g_ed.text.size();
+	}
+
+	// Ctrl+B / U / D / H on a selection: the markers around it, the text inside kept selected
+	void WrapSel(const char* a_mark)
+	{
+		const std::string m = a_mark;
+		const std::size_t s = Bound(SelStart()), e = Bound(SelEnd());
+		g_ed.text.insert(e, m);
+		g_ed.text.insert(s, m);
+		g_ed.anchor = s + m.size();
+		g_ed.caret = e + m.size();
+		g_ed.dirty = true;
+	}
+
+	void Restore(std::vector<Snap>& a_from, std::vector<Snap>& a_to)
+	{
+		if (a_from.empty()) {
+			g_api->Sound(g_app, "back");
+			return;
+		}
+		a_to.push_back({ g_ed.text, g_ed.caret, g_ed.anchor });
+		Snap s = std::move(a_from.back());
+		a_from.pop_back();
+		g_ed.text = std::move(s.text);
+		g_ed.caret = std::min(s.caret, g_ed.text.size());
+		g_ed.anchor = s.anchor;
+		g_ed.comp.clear();
+		g_ed.cand.clear();
+		g_ed.dirty = true;
+		g_lastKind = 0;
+	}
+
+	// after a key or typed text: one undo step for a change (a run of typing or of Backspace is one step)
+	void Changed(const Snap& a_before, int a_kind)
+	{
+		if (a_before.text == g_ed.text) {
+			if (a_before.caret != g_ed.caret) g_lastKind = 0;  // the caret moved: the next typing is a new step
+			return;
+		}
+		if (!a_kind || a_kind != g_lastKind || g_undo.empty()) {
+			g_undo.push_back(a_before);
+			if (g_undo.size() > 300) g_undo.erase(g_undo.begin());
+		}
+		g_redo.clear();
+		g_lastKind = a_kind;
+	}
+
 	// Ctrl+E while writing: the body is kept, the details page opens, its Back goes on writing
 	void PauseForDetails(bool a_show = true)
 	{
@@ -1172,24 +1367,65 @@ namespace
 		const Entry* e = Find(g_entry);
 		g_detailsFromEditor = false;
 		if (!e) return Go(Page::kHome, "pop");
+		g_keepHistory = true;
 		OpenEditor("body", e->body, false, Page::kEntry);
 		if (g_bodyCaret <= g_ed.text.size()) g_ed.caret = g_bodyCaret;
 		g_bodyCaret = std::string::npos;
 		Show();
 	}
 
-	void EditKey(int a_vk, int a_mods)
+	bool MoveKey(int a_vk)
+	{
+		switch (a_vk) {
+		case STARPHONE_VK_LEFT:
+		case STARPHONE_VK_RIGHT:
+		case STARPHONE_VK_UP:
+		case STARPHONE_VK_DOWN:
+		case STARPHONE_VK_HOME:
+		case STARPHONE_VK_END:
+		case STARPHONE_VK_PRIOR:
+		case STARPHONE_VK_NEXT: return true;
+		default: return false;
+		}
+	}
+
+	void EditKeyInner(int a_vk, int a_mods)
 	{
 		auto&      t = g_ed.text;
 		const bool ctrl = a_mods & STARPHONE_MOD_CTRL;
+		const bool shift = a_mods & STARPHONE_MOD_SHIFT;
 		if (a_vk == STARPHONE_VK_ESCAPE) return FinishEditor(!g_ed.line);  // a one-line field: Esc cancels
+		if (MoveKey(a_vk)) {
+			// Shift + a move selects from where the caret was; a plain Left / Right ends a selection at its edge
+			if (shift) {
+				if (g_ed.anchor == std::string::npos) g_ed.anchor = g_ed.caret;
+			} else if (HasSel() && !ctrl && (a_vk == STARPHONE_VK_LEFT || a_vk == STARPHONE_VK_RIGHT)) {
+				g_ed.caret = a_vk == STARPHONE_VK_LEFT ? SelStart() : SelEnd();
+				g_ed.anchor = std::string::npos;
+				SnapCaret();
+				Show();
+				return;
+			} else {
+				g_ed.anchor = std::string::npos;
+			}
+		} else if (!HasSel()) {
+			g_ed.anchor = std::string::npos;  // an empty selection is none: what comes next must not select
+		}
 		if (ctrl) {
-			if (g_ed.line && a_vk != 'S') return;
+			if (g_ed.line && a_vk != 'S' && a_vk != 'A' && a_vk != 'C' && a_vk != 'X' && a_vk != 'V' && !MoveKey(a_vk)) return;
 			switch (a_vk) {
-			case 'B': Wrap("**"); break;
-			case 'U': Wrap("__"); break;
-			case 'D': Wrap("~~"); break;
-			case 'H': Wrap("=="); break;
+			case 'A': SelectAll(); break;
+			case 'C': CopySel(); return;
+			case 'X':
+				if (!HasSel()) return;
+				CopySel();
+				DeleteSel();
+				break;
+			case 'V': Paste(); break;
+			case 'B': HasSel() ? WrapSel("**") : Wrap("**"); break;
+			case 'U': HasSel() ? WrapSel("__") : Wrap("__"); break;
+			case 'D': HasSel() ? WrapSel("~~") : Wrap("~~"); break;
+			case 'H': HasSel() ? WrapSel("==") : Wrap("=="); break;
 			case '1': ToggleLine("# "); break;
 			case '2': ToggleLine("## "); break;
 			case 'L': ToggleLine("- "); break;
@@ -1218,6 +1454,15 @@ namespace
 			}
 			Show();
 			return;
+		}
+		if (HasSel()) {
+			if (a_vk == STARPHONE_VK_BACK || a_vk == STARPHONE_VK_DELETE) {
+				DeleteSel();
+				SnapCaret();
+				Show();
+				return;
+			}
+			if (a_vk == STARPHONE_VK_RETURN || a_vk == STARPHONE_VK_TAB) DeleteSel();  // replaced by what the key puts in
 		}
 		switch (a_vk) {
 		case STARPHONE_VK_BACK: {
@@ -1326,6 +1571,22 @@ namespace
 		}
 		SnapCaret();
 		Show();
+	}
+
+	void EditKey(int a_vk, int a_mods)
+	{
+		const bool ctrl = a_mods & STARPHONE_MOD_CTRL, shift = a_mods & STARPHONE_MOD_SHIFT;
+		if (ctrl && (a_vk == 'Z' || a_vk == 'Y')) {
+			if (a_vk == 'Y' || shift) Restore(g_redo, g_undo);  // Ctrl+Y, Ctrl+Shift+Z: redo
+			else Restore(g_undo, g_redo);
+			SnapCaret();
+			Show();
+			return;
+		}
+		const Snap before{ g_ed.text, g_ed.caret, g_ed.anchor };
+		const bool one = !ctrl && !HasSel() && (a_vk == STARPHONE_VK_BACK || a_vk == STARPHONE_VK_DELETE);
+		EditKeyInner(a_vk, a_mods);
+		if (g_page == Page::kEditor) Changed(before, one ? 2 : 0);
 	}
 
 	void Composed(const std::string& a_json)
@@ -1540,8 +1801,11 @@ namespace
 			if (g_ed.typing && g_ed.field == "body") g_api->SetTimer(g_app, "autosave", 5000, 1);
 			if (g_page == Page::kEditor) Show();
 			break;
-		case STARPHONE_EVENT_CHAR:
+		case STARPHONE_EVENT_CHAR: {
 			if (g_page != Page::kEditor) break;
+			const Snap before{ g_ed.text, g_ed.caret, g_ed.anchor };
+			const bool replacing = HasSel();
+			DeleteSel();
 			if (g_ed.line) {
 				std::string one;
 				for (char c : text) if (c != '\n' && c != '\r') one += c;
@@ -1549,8 +1813,11 @@ namespace
 			} else {
 				Insert(text);
 			}
+			Changed(before, replacing ? 0 : 1);
+			if (text == " " || text == "\n") g_lastKind = 0;  // a word or a line is one undo step
 			Show();
 			break;
+		}
 		case STARPHONE_EVENT_EDITKEY:
 			if (g_page == Page::kEditor) EditKey(ev->key, ev->value);
 			break;

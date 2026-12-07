@@ -36,6 +36,10 @@ Typing goes to the journal only while the editor is open; the game gets no keybo
 | Ctrl+Enter | tick a to-do |
 | Ctrl+P | take a photo (back to writing afterwards) |
 | Ctrl+E | details: activity, place, music, tags, photos |
+| Shift + arrows, Home, End, PageUp, PageDown | select |
+| Ctrl+A | select all |
+| Ctrl+C / Ctrl+X / Ctrl+V | copy / cut / paste (the system clipboard; copies made here keep their styles) |
+| Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z) | undo / redo |
 | arrows, Home, End, PageUp, PageDown | move |
 
 ## Requirements
