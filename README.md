@@ -40,6 +40,10 @@ Typing goes to the journal only while the editor is open; the game gets no keybo
 | Ctrl+A | select all |
 | Ctrl+C / Ctrl+X / Ctrl+V | copy / cut / paste (the system clipboard; copies made here keep their styles) |
 | Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z) | undo / redo |
+
+An entry holds up to 10,000 characters (one-line fields such as tags: 40); the count shows near the limit.
+Paste takes plain text and StarNote's own rich text only, up to 256 KB on the clipboard. Characters the phone
+cannot draw (emoji, control and invisible format characters) are left out.
 | arrows, Home, End, PageUp, PageDown | move |
 
 ## Requirements

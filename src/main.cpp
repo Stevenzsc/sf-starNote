@@ -442,8 +442,56 @@ namespace
 		Page                     back = Page::kEntry;
 		bool                     dirty = false;
 		std::size_t              anchor = std::string::npos;  // the selection's other end (Shift + moves); npos: none
+		std::string              notice;                      // a one-time line under the text (paste refused, limit)
 	};
 	Editor g_ed;
+
+	// Length limits, in characters as shown (markup not counted). An entry of 10 000: a long journal page; its JSON
+	// (at most 3 bytes a CJK character, plus styles) stays well inside StarPhone's 64 KB per saved value, and the
+	// phone lays the whole text out again on every key without a hitch. One-line fields (tag, place, ...): 40.
+	constexpr int         kMaxBodyChars = 10000;
+	constexpr int         kMaxLineChars = 40;
+	constexpr std::size_t kMaxClipBytes = 256 * 1024;  // a bigger clipboard is not even read
+
+	int ShownChars(const std::string& a_s)
+	{
+		const auto p = Plain(a_s);
+		return Chars(p, 0, p.size());
+	}
+	int MaxChars() { return g_ed.line ? kMaxLineChars : kMaxBodyChars; }
+
+	// text the phone can draw: no control characters (line breaks stay), no invisible format characters, nothing
+	// outside the Basic Multilingual Plane (emoji: the phone's fonts have none); a_dropped is set when any went
+	std::string CleanText(const std::string& a_s, bool& a_dropped)
+	{
+		std::string out;
+		for (std::size_t i = 0; i < a_s.size();) {
+			const auto  c0 = static_cast<unsigned char>(a_s[i]);
+			const int   len = c0 < 0x80 ? 1 : (c0 >> 5) == 6 ? 2 : (c0 >> 4) == 14 ? 3 : (c0 >> 3) == 30 ? 4 : 0;
+			std::uint32_t cp = 0;
+			bool        ok = len > 0 && i + std::size_t(len) <= a_s.size();
+			if (ok) {
+				cp = len == 1 ? c0 : len == 2 ? (c0 & 0x1F) : len == 3 ? (c0 & 0x0F) : (c0 & 0x07);
+				for (int k = 1; k < len; ++k) {
+					const auto cc = static_cast<unsigned char>(a_s[i + std::size_t(k)]);
+					if ((cc & 0xC0) != 0x80) ok = false;
+					cp = (cp << 6) | (cc & 0x3F);
+				}
+			}
+			const std::size_t step = ok ? std::size_t(len) : 1;
+			if (ok && cp == '\r') {  // Windows line ends: the \n stays
+				i += step;
+				continue;
+			}
+			const bool keep = ok && (cp == '\n' || (cp >= 0x20 && cp != 0x7F && !(cp >= 0x80 && cp <= 0x9F) && !(cp >= 0x200B && cp <= 0x200F) &&
+			                                        !(cp >= 0x2028 && cp <= 0x202E) && !(cp >= 0x2060 && cp <= 0x206F) && !(cp >= 0xD800 && cp <= 0xDFFF) &&
+			                                        !(cp >= 0xFE00 && cp <= 0xFE0F) && cp != 0xFEFF && cp < 0xFFF0));
+			if (keep) out.append(a_s, i, step);
+			else a_dropped = true;
+			i += step;
+		}
+		return out;
+	}
 
 	// the selection: anchor .. caret, either way round
 	bool        HasSel() { return g_ed.anchor != std::string::npos && g_ed.anchor != g_ed.caret && g_ed.anchor <= g_ed.text.size(); }
@@ -932,8 +980,16 @@ namespace
 		} else if (!g_ed.typing) {
 			blocks.push_back({ { "note", T("正在连接键盘…", "Connecting the keyboard…") } });
 		}
+		// under the text: what was refused (paste, length), and the length once it nears the limit
+		auto status = [&] {
+			if (!g_ed.notice.empty()) blocks.push_back({ { "rich", "{#FF8A65}" + Escape(g_ed.notice) + "{/}" }, { "size", "s" } });
+			if (const int n = ShownChars(g_ed.text); n * 10 >= MaxChars() * 8) {
+				blocks.push_back({ { "note", std::to_string(n) + " / " + std::to_string(MaxChars()) } });
+			}
+		};
 		if (g_ed.line) {
 			blocks.push_back({ { "rich", "## " + EditorMarkup() } });
+			status();
 			prompts = json::array({ json::array({ "Enter", T("确定", "OK") }), json::array({ "Esc", T("取消", "Cancel") }) });
 		} else {
 			if (g_ed.field == "body") {  // the entry's photos above the text (pictures only)
@@ -942,6 +998,7 @@ namespace
 				}
 			}
 			blocks.push_back({ { "rich", EditorMarkup() } });
+			status();
 			blocks.push_back({ { "hr", true } });
 			if (g_prefs.hints) {
 				blocks.push_back({ { "note", T("Ctrl+B 粗体 · Ctrl+U 下划线 · Ctrl+D 删除线 · Ctrl+H 高亮 · Ctrl+1 / 2 标题 · Ctrl+L 列表 · Ctrl+T 待办 · Ctrl+Q 引用 · Ctrl+Enter 勾选 · Ctrl+P 拍照 · Ctrl+E 活动、地点、音乐、标签、照片 · Shift+方向键 选择 · Ctrl+A 全选 · Ctrl+C / X / V 复制 / 剪切 / 粘贴 · Ctrl+Z 撤销 · Ctrl+Y 重做",
@@ -1265,34 +1322,89 @@ namespace
 		DropEmptyPairs();
 	}
 
-	std::string g_clipMarkup, g_clipPlain;  // the last copy: pasted back with its styles while the clipboard still has it
-
 	void CopySel()
 	{
 		if (!HasSel()) return;
-		g_clipMarkup = SelMarkup();
-		g_clipPlain = Plain(g_clipMarkup);
-		Clip::Set(g_clipPlain);
+		const std::string markup = SelMarkup();
+		Clip::Set(Plain(markup), markup);  // other programs get the plain text, StarNote the styles too
 	}
 
+	// StarNote markup from the clipboard, made safe: only the journal's own markup survives (any other "{...}" is
+	// escaped into text), characters the phone cannot draw go, and a style left open is closed
+	std::string SanitizeRich(const std::string& a_s, bool& a_dropped)
+	{
+		std::string out;
+		for (std::size_t i = 0; i < a_s.size();) {
+			if (a_s[i] == '\\' && i + 1 < a_s.size()) {
+				const std::size_t n = NextChar(a_s, i + 1);
+				const std::string ch = CleanText(a_s.substr(i + 1, n - i - 1), a_dropped);
+				if (!ch.empty() && ch != "\n") out += "\\" + ch;
+				i = n;
+				continue;
+			}
+			const std::size_t n = NextChar(a_s, i);
+			const std::string ch = CleanText(a_s.substr(i, n - i), a_dropped);
+			if (ch == "{") out += "\\{";
+			else out += ch;
+			i = n;
+		}
+		std::array<int, 4> count{};
+		for (std::size_t i = 0; i + 1 < out.size();) {
+			if (out[i] == '\\') {
+				i = NextChar(out, i + 1);
+				continue;
+			}
+			bool mark = false;
+			for (std::size_t k = 0; k < 4; ++k) {
+				if (out.compare(i, 2, kMarks[k]) == 0) {
+					++count[k];
+					mark = true;
+					break;
+				}
+			}
+			i = mark ? i + 2 : NextChar(out, i);
+		}
+		for (std::size_t k = 0; k < 4; ++k) {
+			if (count[k] % 2) out += kMarks[k];
+		}
+		return out;
+	}
+
+	// Ctrl+V: plain text, or StarNote's own rich text; nothing else (pictures, files) and nothing too big
 	void Paste()
 	{
+		const auto clip = Clip::Get(kMaxClipBytes);
+		if (clip.tooBig) {
+			g_ed.notice = L("剪贴板里的文字太长，没有粘贴。", "The clipboard text is too long to paste.");
+			return g_api->Sound(g_app, "back");
+		}
+		bool        dropped = false;
 		std::string clean;
-		for (const char c : Clip::Get()) {
-			if (c == '\r') continue;
+		for (const char c : clip.text) {
 			if (c == '\t') clean += "    ";
 			else clean += c;
 		}
-		if (clean.empty()) return;
-		// copied here: pasted with its styles; text from elsewhere is plain (markup characters escaped)
-		std::string ins = clean == g_clipPlain && !g_clipMarkup.empty() ? g_clipMarkup : Escape(clean);
+		clean = CleanText(clean, dropped);
+		if (clean.empty()) {
+			g_ed.notice = clip.hasText ? L("剪贴板里没有能显示的文字。", "The clipboard has no text the phone can show.")
+			                           : L("只能粘贴文字。", "Only text can be pasted.");
+			return g_api->Sound(g_app, "back");
+		}
+		// a copy from StarNote keeps its styles (when it still matches the plain text); text from elsewhere is plain
+		std::string ins;
+		if (!clip.rich.empty()) {
+			bool              richDropped = false;
+			const std::string rich = SanitizeRich(clip.rich, richDropped);
+			if (Plain(rich) == clean) ins = rich;
+		}
+		if (ins.empty()) ins = Escape(clean);
 		if (g_ed.line) std::replace(ins.begin(), ins.end(), '\n', ' ');
-		if (ins.size() > 32768) ins.resize(PrevChar(ins, 32768));
 		DeleteSel();
 		g_ed.text.insert(g_ed.caret, ins);
 		g_ed.caret += ins.size();
 		g_ed.dirty = true;
 		DropEmptyPairs();
+		if (dropped) g_ed.notice = L("已去掉手机显示不了的字符（表情等）。", "Characters the phone cannot show (emoji and such) were left out.");
 	}
 
 	void SelectAll()
@@ -1329,6 +1441,19 @@ namespace
 		g_ed.cand.clear();
 		g_ed.dirty = true;
 		g_lastKind = 0;
+	}
+
+	// a change that makes the text longer than the limit is taken back (shortening an old, longer text is fine)
+	bool WithinLimit(const Snap& a_before)
+	{
+		const int n = ShownChars(g_ed.text);
+		if (n <= MaxChars() || n <= ShownChars(a_before.text)) return true;
+		g_ed.text = a_before.text;
+		g_ed.caret = std::min(a_before.caret, g_ed.text.size());
+		g_ed.anchor = a_before.anchor;
+		g_ed.notice = L("最多 ", "At most ") + std::to_string(MaxChars()) + L(" 字。", " characters.");
+		g_api->Sound(g_app, "back");
+		return false;
 	}
 
 	// after a key or typed text: one undo step for a change (a run of typing or of Backspace is one step)
@@ -1585,8 +1710,12 @@ namespace
 		}
 		const Snap before{ g_ed.text, g_ed.caret, g_ed.anchor };
 		const bool one = !ctrl && !HasSel() && (a_vk == STARPHONE_VK_BACK || a_vk == STARPHONE_VK_DELETE);
+		g_ed.notice.clear();
 		EditKeyInner(a_vk, a_mods);
-		if (g_page == Page::kEditor) Changed(before, one ? 2 : 0);
+		if (g_page != Page::kEditor) return;
+		if (!WithinLimit(before)) return Show();
+		Changed(before, one ? 2 : 0);
+		if (!g_ed.notice.empty()) Show();  // set after the key's own redraw (paste)
 	}
 
 	void Composed(const std::string& a_json)
@@ -1803,15 +1932,21 @@ namespace
 			break;
 		case STARPHONE_EVENT_CHAR: {
 			if (g_page != Page::kEditor) break;
-			const Snap before{ g_ed.text, g_ed.caret, g_ed.anchor };
+			const Snap  before{ g_ed.text, g_ed.caret, g_ed.anchor };
+			bool        dropped = false;
+			std::string typed = CleanText(text, dropped);  // emoji and the like: the phone cannot draw them
+			if (g_ed.line) std::erase(typed, '\n');
+			g_ed.notice.clear();
+			if (typed.empty()) {
+				if (dropped) g_api->Sound(g_app, "back");
+				break;
+			}
 			const bool replacing = HasSel();
 			DeleteSel();
-			if (g_ed.line) {
-				std::string one;
-				for (char c : text) if (c != '\n' && c != '\r') one += c;
-				Insert(one);
-			} else {
-				Insert(text);
+			Insert(typed);
+			if (!WithinLimit(before)) {
+				Show();
+				break;
 			}
 			Changed(before, replacing ? 0 : 1);
 			if (text == " " || text == "\n") g_lastKind = 0;  // a word or a line is one undo step
