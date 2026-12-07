@@ -505,6 +505,10 @@ namespace
 		return sub;
 	}
 
+	// a music note from the phone's icon font (U+E8D6, Segoe Fluent Icons): text in the icon range is drawn with it;
+	// U+266A has no glyph in the phone's text fonts (a box)
+	const std::string kNoteGlyph = "\xEE\xA3\x96 ";
+
 	constexpr std::size_t kMaxPhotos = 3;
 
 	// an entry's photos side by side (one row of tiles: pictures only)
@@ -735,7 +739,7 @@ namespace
 		}
 		if (!e->altitude.empty()) kv(T("海拔（地表相对）", "Altitude (local)"), e->altitude + " m");
 		kv(T("天气", "Weather"), Weather(*e));
-		kv(T("音乐", "Music"), e->music);
+		kv(T("音乐", "Music"), e->music.empty() ? std::string{} : kNoteGlyph + e->music);
 		kv(T("活动", "Activity"), ActivityName(e->activity));
 		kv(T("任务", "Quest"), e->quest);
 		if (!e->tags.empty()) {
@@ -767,7 +771,7 @@ namespace
 		blocks.push_back(Link(T("音乐", "Music"), "ed-music", json(e->music.empty() ? L("无", "none") : e->music), "E8D6"));
 		{
 			const auto now = Query("music_playing") == "1" ? Query("music_title") : std::string{};
-			blocks.push_back(Link(T("   用正在播放的", "   Use what is playing"), "music-now", json(now.empty() ? L("未在播放", "nothing playing") : now), "E768"));
+			blocks.push_back(Link(T("   用正在播放的", "   Use what is playing"), "music-now", json(now.empty() ? L("未在播放", "nothing playing") : kNoteGlyph + now), "E768"));
 		}
 		std::string tags;
 		for (const auto& x : e->tags) tags += (tags.empty() ? "#" : " #") + x;
