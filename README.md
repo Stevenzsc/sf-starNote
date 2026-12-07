@@ -5,18 +5,22 @@ It is an SFSE plugin that adds a tile to the phone through the StarPhone App API
 
 ## What an entry keeps
 
-- real time and game date / game hours
+- the in-game date and clock (and the real time)
 - system, planet, place, coordinates and altitude (on a planet surface)
 - the planet's weather: temperature, pressure, gravity
 - the track the phone's Music app was playing
 - an activity (exploring, combat, trading, piloting, ...) and the tracked quest
-- tags and photos (phone camera and photo mode)
+- tags and up to 3 photos (phone camera and photo mode), shown side by side
 - a rich text body typed with the real keyboard and your IME (Chinese, Japanese, ...)
 
 ## Pages
 
-Timeline (with search and "On this day"), Calendar (last 30 days, streak, days), Places (by planet, with a map of the
-current planet), Tags and activities. Entries are saved per character in
+Timeline (with search and "On this day"), Calendar (last 30 days, streak, months), Places (by planet), Activities and
+Tags. Lists load a page of entries at a time ("Load more"). Photos are picked from a masonry grid like the Gallery's,
+or taken right away: the camera comes back to the journal with the new photo in the entry.
+
+Settings > App settings > StarNote: dates by the game calendar or real time, keep the music playing, photos in lists,
+shortcut hints while writing, entries per list page. Entries are saved per character in
 `Documents\My Games\Starfield\PhoneBank\<character>\apps\stevenzsc.starnote.json`.
 
 ## Editor keys
@@ -30,11 +34,14 @@ Typing goes to the journal only while the editor is open; the game gets no keybo
 | Ctrl+1 / Ctrl+2 | heading |
 | Ctrl+L / Ctrl+T / Ctrl+Q | list / to-do / quote |
 | Ctrl+Enter | tick a to-do |
+| Ctrl+P | take a photo (back to writing afterwards) |
+| Ctrl+E | details: activity, place, music, tags, photos |
 | arrows, Home, End, PageUp, PageDown | move |
 
 ## Requirements
 
-SFSE, StarPhone Pro Max with App API TextCapture (1.5.1 or newer).
+SFSE, StarPhone Pro Max 1.6.0 or newer (picture grids, camera return, game calendar query). With 1.5.1 the journal
+works, but shows real dates and the photo picker and camera return do not.
 
 ## Build
 
