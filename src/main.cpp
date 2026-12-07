@@ -390,6 +390,8 @@ namespace
 	std::string g_anim;  // next page's slide
 	json        g_photoList = json::array();  // last Fetch "photos"
 	json        g_questList = json::array();  // last Fetch "quests"
+	bool        g_waitShot = false;  // went to the camera from the photo picker: the new photo joins the entry
+	std::string g_newestBefore;      // the newest photo when it went
 
 	// ---- editor ----
 	struct Editor
@@ -531,15 +533,7 @@ namespace
 				}
 			}
 		} else if (g_tab == 2) {
-			// places: planets with their places, and a map of the entries on the current planet
-			const std::string here = Query("planet");
-			json              points = json::array();
-			for (const auto& e : g_entries) {
-				if (e.gps && !here.empty() && e.planet == here && points.size() < 64) {
-					points.push_back({ (e.lon + 180.0) / 360.0, (90.0 - e.lat) / 180.0, e.Title() });
-				}
-			}
-			if (!points.empty()) blocks.push_back({ { "map", points }, { "title", here } });
+			// places: planets with their places (a map of entry points was dropped: its labels overlapped and it said little)
 			std::map<std::string, std::map<std::string, int>> planets;
 			for (const auto& e : g_entries) ++planets[e.planet.empty() ? (e.system.empty() ? L("太空", "Space") : e.system) : e.planet][e.place];
 			for (const auto& [planet, places] : planets) {
@@ -674,7 +668,15 @@ namespace
 		if (g_detailsFromEditor) blocks.push_back(Link(T("继续写", "Back to writing"), "entry", nullptr, "E70F"));
 		blocks.push_back(Link(T("活动", "Activity"), "activity", json(e->activity.empty() ? L("未设置", "not set") : ActivityName(e->activity)), "E7C3"));
 		blocks.push_back(Link(T("地点", "Place"), "ed-place", json(e->Where().empty() ? L("未设置", "not set") : e->Where()), "E707"));
+		{
+			const auto here = !Query("place").empty() ? Query("place") : !Query("planet").empty() ? Query("planet") : Query("system");
+			blocks.push_back(Link(T("   用当前地点", "   Use where I am"), "place-now", json(here.empty() ? L("位置未知", "unknown") : here), "E81D"));
+		}
 		blocks.push_back(Link(T("音乐", "Music"), "ed-music", json(e->music.empty() ? L("无", "none") : "♪ " + e->music), "E8D6"));
+		{
+			const auto now = Query("music_playing") == "1" ? Query("music_title") : std::string{};
+			blocks.push_back(Link(T("   用正在播放的", "   Use what is playing"), "music-now", json(now.empty() ? L("未在播放", "nothing playing") : "♪ " + now), "E768"));
+		}
 		std::string tags;
 		for (const auto& x : e->tags) tags += (tags.empty() ? "#" : " #") + x;
 		blocks.push_back(Link(T("标签", "Tags"), "tags", json(tags.empty() ? L("无", "none") : tags), "E8EC"));
@@ -727,9 +729,10 @@ namespace
 		const Entry* e = Find(g_entry);
 		if (!e) return HomePage();
 		json blocks = json::array();
-		blocks.push_back({ { "note", T("Enter 添加或移除。最新的在前。", "Enter adds or removes. Newest first.") } });
+		blocks.push_back(Link(T("拍新照片", "Take a new photo"), "shoot", T("打开相机；拍好回来，新照片会加进这篇日记", "Opens the camera; the new photo joins this entry when you come back"), "E722"));
+		blocks.push_back({ { "note", T("Enter 添加或移除。最近 40 张，最新的在前。", "Enter adds or removes. The latest 40, newest first.") } });
 		int n = 0;
-		for (auto it = g_photoList.rbegin(); it != g_photoList.rend() && n < 40; ++it) {
+		for (auto it = g_photoList.begin(); it != g_photoList.end() && n < 40; ++it) {
 			if (!it->is_object() || !(*it).contains("path")) continue;
 			const auto path = (*it)["path"].get<std::string>();
 			const bool on = std::find(e->photos.begin(), e->photos.end(), path) != e->photos.end();
@@ -990,9 +993,22 @@ namespace
 	}
 
 	// the caret is never between the two characters of a marker
+	// the line marker at a line start ("# ", "- ", "[ ] ", ...): drawn as a heading, bullet or box, so the caret never
+	// stands inside it either (one-line fields have none)
+	std::size_t PrefixLen(std::size_t a_lineStart)
+	{
+		if (g_ed.line) return 0;
+		for (const char* p : { "## ", "# ", "- ", "> ", "[ ] ", "[x] ", "[X] " }) {
+			if (g_ed.text.compare(a_lineStart, std::char_traits<char>::length(p), p) == 0) return std::char_traits<char>::length(p);
+		}
+		return 0;
+	}
+
 	void SnapCaret()
 	{
 		if (g_ed.caret > 0 && MarkAt(g_ed.caret - 1)) --g_ed.caret;
+		const std::size_t s = LineStart(g_ed.caret), p = PrefixLen(s);
+		if (g_ed.caret < s + p) g_ed.caret = s + p;
 	}
 
 	// empty pairs ("****") go away, the caret kept in place
@@ -1073,6 +1089,13 @@ namespace
 		switch (a_vk) {
 		case STARPHONE_VK_BACK: {
 			SnapCaret();
+			if (const std::size_t s = LineStart(g_ed.caret), p = PrefixLen(s); p && g_ed.caret == s + p) {
+				t.erase(s, p);  // Backspace right after a line marker takes the whole marker
+				g_ed.caret = s;
+				g_ed.dirty = true;
+				Show();
+				return;  // not snapped back over the next line's marker
+			}
 			const std::size_t c = SkipMarksLeft(g_ed.caret);
 			if (c < g_ed.caret && MarkAt(g_ed.caret) && t.compare(g_ed.caret - 2, 2, t, g_ed.caret, 2) == 0 && c + 2 == g_ed.caret) {
 				// the caret in an empty pair (just made with Ctrl+B ...): the pair goes
@@ -1091,7 +1114,11 @@ namespace
 		case STARPHONE_VK_DELETE: {
 			SnapCaret();
 			const std::size_t c = SkipMarksRight(g_ed.caret);
-			if (c < t.size()) {
+			if (c < t.size() && t[c] == '
+') {
+				t.erase(c, 1 + PrefixLen(c + 1));  // joining the next line: its marker goes too
+				g_ed.dirty = true;
+			} else if (c < t.size()) {
 				t.erase(c, NextChar(t, c) - c);
 				g_ed.dirty = true;
 				DropEmptyPairs();
@@ -1100,6 +1127,10 @@ namespace
 		}
 		case STARPHONE_VK_LEFT: {
 			SnapCaret();
+			if (const std::size_t s = LineStart(g_ed.caret); g_ed.caret == s + PrefixLen(s)) {
+				g_ed.caret = s > 0 ? s - 1 : g_ed.caret;  // from a line's first character to the end of the line above
+				break;
+			}
 			const std::size_t c = SkipMarksLeft(g_ed.caret);
 			g_ed.caret = c > 0 ? PrevChar(t, c) : c;
 			break;
@@ -1136,7 +1167,11 @@ namespace
 			break;
 		}
 		case STARPHONE_VK_RETURN: {
-			if (g_ed.line) return FinishEditor(true);
+			if (g_ed.line) {
+				// an empty tag, activity or search is not a value: Enter waits for text (Esc cancels); place and music may be cleared
+				if (Plain(t).find_first_not_of(' ') == std::string::npos && g_ed.field != "place" && g_ed.field != "music") return;
+				return FinishEditor(true);
+			}
 			// lists go on: the same marker on the new line; Enter on an empty item ends the list
 			const std::size_t s = LineStart(g_ed.caret);
 			const std::string line = t.substr(s, LineEnd(s) - s);
@@ -1245,6 +1280,24 @@ namespace
 			bool preset = false;
 			for (const auto& a : kActivities) preset |= e->activity == a.key;
 			OpenEditor("activity", preset ? std::string{} : e->activity, true, Page::kDetails);
+		} else if (to == "place-now" && e) {
+			// where, coordinates, altitude and weather from now (game time and the rest stay)
+			e->system = Query("system"), e->planet = Query("planet"), e->place = Query("place");
+			e->locationId = Query("location_id");
+			e->gps = Query("gps") == "1";
+			if (e->gps) e->lat = std::atof(Query("lat").c_str()), e->lon = std::atof(Query("lon").c_str());
+			e->altitude = Query("altitude");
+			e->temperature = Query("temperature"), e->pressure = Query("pressure"), e->gravity = Query("gravity");
+			e->edited = NowMs();
+			SaveEntry(*e);
+			g_api->Sound(g_app, "ok");
+			Show();
+		} else if (to == "music-now" && e) {
+			e->music = Query("music_playing") == "1" ? Query("music_title") : std::string{};
+			e->edited = NowMs();
+			SaveEntry(*e);
+			g_api->Sound(g_app, "ok");
+			Show();
 		} else if (to == "ed-place" && e) {
 			OpenEditor("place", e->place, true, Page::kDetails);
 		} else if (to == "ed-music" && e) {
@@ -1270,7 +1323,7 @@ namespace
 		} else if (starts("photo:") && e) {
 			// the n-th photo of the newest-first list shown
 			int idx = std::atoi(to.c_str() + 6), n = 0;
-			for (auto it = g_photoList.rbegin(); it != g_photoList.rend(); ++it) {
+			for (auto it = g_photoList.begin(); it != g_photoList.end(); ++it) {
 				if (!it->is_object() || !it->contains("path")) continue;
 				if (n++ != idx) continue;
 				const auto path = (*it)["path"].get<std::string>();
@@ -1281,6 +1334,15 @@ namespace
 				break;
 			}
 			Show();
+		} else if (to == "shoot" && e) {
+			g_newestBefore.clear();
+			for (auto it = g_photoList.begin(); it != g_photoList.end(); ++it) {
+				if (it->is_object() && it->contains("path")) {
+					g_newestBefore = (*it)["path"].get<std::string>();
+					break;
+				}
+			}
+			g_waitShot = g_api->Action(g_app, "open_camera", "{}", "shot") == 0;
 		} else if (to == "recapture" && e) {
 			Capture(*e);
 			SaveEntry(*e);
@@ -1300,6 +1362,8 @@ namespace
 			if (g_page == Page::kEditor && !Find(g_entry) && g_ed.field != "search") g_page = Page::kHome;
 			if (g_page == Page::kEditor && HasCapture()) g_api->TextCapture(g_app, 1);  // came back to the editor
 			if (g_page != Page::kHome && g_page != Page::kList && g_page != Page::kEditor && !Find(g_entry)) g_page = Page::kHome;
+			if (g_page == Page::kPhotos && HasFetch()) g_api->Fetch(g_app, "photos", "photos");  // back from the camera
+			if (g_waitShot) g_api->SetTimer(g_app, "shot", 1500, 1);  // the photo file may come a moment later
 			Show();
 			break;
 		case STARPHONE_EVENT_CLOSE:
@@ -1342,6 +1406,10 @@ namespace
 			break;
 		case STARPHONE_EVENT_TIMER:
 			if (target == "autosave" && g_page == Page::kEditor && g_ed.field == "body" && g_ed.dirty) SaveBody();
+			if (target == "shot") {
+				if (g_waitShot && g_page == Page::kPhotos && HasFetch()) g_api->Fetch(g_app, "photos", "photos");
+				else g_api->SetTimer(g_app, "shot", 0, 0);
+			}
 			break;
 		case STARPHONE_EVENT_DIALOG:
 			if (target == "delete" && ev->value == 0) {
@@ -1357,6 +1425,25 @@ namespace
 			const json j = json::parse(text, nullptr, false);
 			if (target == "photos" && j.is_array()) {
 				g_photoList = j;
+				// back from the camera: the photo taken there joins the entry
+				if (g_waitShot) {
+					std::string newest;
+					for (auto it = g_photoList.begin(); it != g_photoList.end(); ++it) {
+						if (it->is_object() && it->contains("path")) {
+							newest = (*it)["path"].get<std::string>();
+							break;
+						}
+					}
+					if (!newest.empty() && newest != g_newestBefore) {
+						g_waitShot = false;
+						g_api->SetTimer(g_app, "shot", 0, 0);
+						if (Entry* e = Find(g_entry); e && std::find(e->photos.begin(), e->photos.end(), newest) == e->photos.end()) {
+							e->photos.push_back(newest);
+							e->edited = NowMs();
+							SaveEntry(*e);
+						}
+					}
+				}
 				if (g_page == Page::kPhotos) Show();
 			} else if (target == "questlist" && j.is_array()) {
 				g_questList = j;
