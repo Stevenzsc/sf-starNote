@@ -40,8 +40,7 @@ Typing goes to the journal only while the editor is open; the game gets no keybo
 
 ## Requirements
 
-SFSE, StarPhone Pro Max 1.6.0 or newer (picture grids, camera return, game calendar query). With 1.5.1 the journal
-works, but shows real dates and the photo picker and camera return do not.
+SFSE, StarPhone Pro Max 1.5.1 or newer.
 
 ## Build
 
