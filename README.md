@@ -48,7 +48,7 @@ cannot draw (emoji, control and invisible format characters) are left out.
 
 ## Requirements
 
-SFSE, StarPhone Pro Max 1.5.1 or newer.
+SFSE, StarPhone Pro Max 1.5.2 or newer.
 
 ## Build
 
