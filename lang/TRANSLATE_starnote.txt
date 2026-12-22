@@ -1,0 +1,134 @@
+# StarNote translation. Save as <code>.tsv (the phone's language code: ru, ja, de, fr, ...) in
+# Data\SFSE\Plugins\StarNote\lang\ of your mod, UTF-8.
+# Columns: Chinese source (do not change) TAB your translation TAB English (for reference).
+# Leave a translation empty to show the English. \n, \t and \\ are escapes. Lines starting with # are comments.
+# Calendar: @date with {y} {m} {d}; @monthtitle with {y} {month}; @month1..@month12 are the month names.
+# 星记 is also the tile name on the phone's home screen.
+
+星记		StarNote
+探索		Exploring
+战斗		Combat
+交易		Trading
+驾驶飞船		Piloting
+任务		Questing
+建造前哨		Outpost building
+研究		Research
+采矿		Mining
+社交		Socializing
+休息		Resting
+潜行		Sneaking
+无标题		Untitled
+载入更多		Load more
+还有 		
+ 篇		 more
+时间线		Timeline
+日历		Calendar
+地点		Places
+活动		Activities
+标签		Tags
+载入存档后才能写日记：日记跟着角色走。		Load a save first: the journal belongs to a character.
+写新日记		New entry
+记下此刻的地点、时间、天气和音乐		Saves where, when, the weather and the music
+搜索		Search
+那年今日		On this day
+还没有日记。写下第一篇吧。		No entries yet. Write the first one.
+最近 30 天		Last 30 days
+日记		Entries
+本月		This month
+连续天数		Day streak
+写过的天数		Days written
+收藏		Starred
+按月		By month
+ 篇 · 		 entries · 
+ 天		 days
+太空		Space
+还没有地点。		No places yet.
+未设置活动		No activity
+还没有日记。		No entries yet.
+还没有标签。在日记的“详情”里添加。		No tags yet. Add them in an entry's details.
+搜索：		Search: 
+重新搜索		Search again
+没有日记。		No entries.
+（空白）		(empty)
+现实时间		Real time
+游戏时间		Game time
+星系		System
+坐标		Coordinates
+海拔（地表相对）		Altitude (local)
+天气		Weather
+音乐		Music
+最后编辑		Edited
+编辑正文		Edit text
+详情：活动、标签、照片		Details: activity, tags, photos
+删除这篇日记		Delete this entry
+继续写		Back to writing
+未设置		not set
+   用当前地点		   Use where I am
+位置未知		unknown
+无		none
+   用正在播放的		   Use what is playing
+未在播放		nothing playing
+照片		Photos
+用此刻的状态更新		Update to now
+地点、游戏时间、天气、海拔和音乐换成现在的		Place, game time, weather, altitude and music from now
+详情		Details
+当前		current
+自己写…		Your own…
+追踪中的任务		Tracked quests
+清除任务		Clear quest
+新标签…		New tag…
+拍新照片		Take a new photo
+打开相机；拍好回来，新照片会加进这篇日记		Opens the camera; the new photo joins this entry when you come back
+已选 		Picked 
+。方向键选择，Enter 添加或移除（打勾的已添加）。最近 40 张，最新的在前。		. Arrows pick, Enter adds or removes (checked: added). The latest 40, newest first.
+没有照片。用手机相机或拍照模式拍一张。		No photos. Take one with the phone camera or photo mode.
+写日记		Write
+新标签		New tag
+需要更新 StarPhone Pro Max：这个版本还不能用实体键盘打字。		Update StarPhone Pro Max: this version cannot type with the real keyboard yet.
+正在连接键盘…		Connecting the keyboard…
+确定		OK
+取消		Cancel
+Ctrl+B 粗体 · Ctrl+U 下划线 · Ctrl+D 删除线 · Ctrl+H 高亮 · Ctrl+1 / 2 标题 · Ctrl+L 列表 · Ctrl+T 待办 · Ctrl+Q 引用 · Ctrl+Enter 勾选 · Ctrl+P 拍照 · Ctrl+E 活动、地点、音乐、标签、照片 · Shift+方向键 选择 · Ctrl+A 全选 · Ctrl+C / X / V 复制 / 剪切 / 粘贴 · Ctrl+Z 撤销 · Ctrl+Y 重做		Ctrl+B bold · Ctrl+U underline · Ctrl+D strike · Ctrl+H highlight · Ctrl+1 / 2 heading · Ctrl+L list · Ctrl+T to-do · Ctrl+Q quote · Ctrl+Enter check · Ctrl+P photo · Ctrl+E activity, place, music, tags, photos · Shift+arrows select · Ctrl+A select all · Ctrl+C / X / V copy / cut / paste · Ctrl+Z undo · Ctrl+Y redo
+完成		Done
+粗体		Bold
+游戏纪年		Game calendar
+日记日期		Entry dates
+记下正在播放的音乐		Keep the music playing
+新日记自动填上音乐		New entries get the track playing
+列表显示照片		Photos in lists
+关掉后长列表更快		Long lists are faster without
+写作时显示快捷键		Shortcut keys while writing
+列表每次载入篇数		Entries per list page
+这个角色的日记		This character's entries
+星记设置		StarNote settings
+连续写了 		
+剪贴板里的文字太长，没有粘贴。		The clipboard text is too long to paste.
+剪贴板里没有能显示的文字。		The clipboard has no text the phone can show.
+只能粘贴文字。		Only text can be pasted.
+已去掉手机显示不了的字符（表情等）。		Characters the phone cannot show (emoji and such) were left out.
+最多 		At most 
+ 字。		 characters.
+删除日记		Delete entry
+”将被永久删除。		" will be deleted for good.
+删除		Delete
+周日		Sun
+周一		Mon
+周二		Tue
+周三		Wed
+周四		Thu
+周五		Fri
+周六		Sat
+@date		{y}-{m}-{d}
+@monthtitle		{month} {y}
+@month1		January
+@month2		February
+@month3		March
+@month4		April
+@month5		May
+@month6		June
+@month7		July
+@month8		August
+@month9		September
+@month10		October
+@month11		November
+@month12		December

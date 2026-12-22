@@ -46,6 +46,16 @@ Paste takes plain text and StarNote's own rich text only, up to 256 KB on the cl
 cannot draw (emoji, control and invisible format characters) are left out.
 | arrows, Home, End, PageUp, PageDown | move |
 
+## Translations
+
+Chinese and English are built in. Other languages are plain text files anyone can make and ship in their own mod:
+`Data\SFSE\Plugins\StarNote\lang\<code>.tsv`, where `<code>` is the phone's language code (`ru`, `ja`, `de`, ...).
+Start from `lang\TRANSLATE_starnote.txt` (every string, installed with StarNote): one line per string,
+`Chinese source TAB translation TAB English`. An empty translation shows the English. `@date`, `@monthtitle` and
+`@month1`..`@month12` set the calendar; `星记` is also the tile name. The file is read when the phone's language
+changes, so restart the game or switch the language to see edits. When StarNote adds strings,
+`py -I tools/lang_strings.py src lang/<code>.tsv` adds them to a translation and keeps the rest.
+
 ## Requirements
 
 SFSE, StarPhone Pro Max 1.5.2 or newer.

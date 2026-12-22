@@ -23,6 +23,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <ctime>
 #include <map>
 #include <set>
@@ -39,10 +42,112 @@ namespace
 	bool HasCapture() { return g_api && g_api->size >= offsetof(StarPhoneAPI, TextCapture) + sizeof(void*); }
 	bool HasFetch() { return g_api && g_api->size >= offsetof(StarPhoneAPI, Fetch) + sizeof(void*); }
 
-	// text in both UI languages
-	json T(const char* a_zh, const char* a_en) { return json{ { "zh", a_zh }, { "en", a_en } }; }
+	// ---- languages ----
+	// Chinese and English are built in. Any other UI language is a translation file other modders can ship:
+	// Data\SFSE\Plugins\StarNote\lang\<code>.tsv, <code> = the phone's LanguageCode() ("ru", "ja", "de", ...).
+	// One string a line: <Chinese source> TAB <translation> TAB <English, for reference>. '#' starts a comment;
+	// \n, \t and \\ are escapes; an empty or missing translation shows the English. Calendar keys: "@date"
+	// ({y} {m} {d}), "@monthtitle" ({y} {month}), "@month1".."@month12". The template with every string is
+	// lang\TRANSLATE_starnote.txt (made by tools/lang_strings.py).
+	std::map<std::string, std::string> g_tr;      // Chinese source -> translation, for g_trCode
+	std::string                        g_trCode;  // the language g_tr holds ("" none)
+
 	bool Chinese() { return !g_api || g_api->Language() == 1; }
-	std::string L(const char* a_zh, const char* a_en) { return Chinese() ? a_zh : a_en; }
+
+	std::string LangCode()
+	{
+		const char* c = g_api && g_api->LanguageCode ? g_api->LanguageCode() : nullptr;
+		return c ? c : (Chinese() ? "zhhans" : "en");
+	}
+
+	std::string Unescape(const std::string& a_s)
+	{
+		std::string out;
+		for (std::size_t i = 0; i < a_s.size(); ++i) {
+			if (a_s[i] == '\\' && i + 1 < a_s.size()) {
+				const char c = a_s[++i];
+				out += c == 'n' ? '\n' : c == 't' ? '\t' : c;
+			} else {
+				out += a_s[i];
+			}
+		}
+		return out;
+	}
+
+	// the translation file of the phone's language now (again only when the language changed)
+	void LoadLang()
+	{
+		const std::string code = LangCode();
+		if (code == g_trCode) return;
+		g_trCode = code;
+		g_tr.clear();
+		if (Chinese() || code == "en" || code.empty() || code.find_first_of("/\\.:") != std::string::npos) return;
+		std::ifstream in(std::filesystem::path("Data/SFSE/Plugins/StarNote/lang") / (code + ".tsv"), std::ios::binary);
+		if (!in) return;
+		std::string line;
+		int         lineNo = 0;
+		while (std::getline(in, line)) {
+			if (lineNo++ == 0 && line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);  // a UTF-8 BOM
+			if (!line.empty() && line.back() == '\r') line.pop_back();
+			if (line.empty() || line[0] == '#') continue;
+			const auto t1 = line.find('\t');
+			if (t1 == std::string::npos) continue;
+			const auto        t2 = line.find('\t', t1 + 1);
+			const std::string tr = Unescape(line.substr(t1 + 1, t2 == std::string::npos ? std::string::npos : t2 - t1 - 1));
+			if (!tr.empty()) g_tr[Unescape(line.substr(0, t1))] = tr;
+		}
+		REX::INFO("StarNote: {} translated strings for '{}'", g_tr.size(), code);
+	}
+
+	const std::string* Translated(const char* a_zh)
+	{
+		if (g_tr.empty()) return nullptr;
+		const auto it = g_tr.find(a_zh);
+		return it != g_tr.end() ? &it->second : nullptr;
+	}
+
+	// text in every UI language: the phone shows the player's, else English
+	json T(const char* a_zh, const char* a_en)
+	{
+		json j{ { "zh", a_zh }, { "en", a_en } };
+		if (const auto* tr = Translated(a_zh)) j[g_trCode] = *tr;
+		return j;
+	}
+	std::string L(const char* a_zh, const char* a_en)
+	{
+		if (Chinese()) return a_zh;
+		const auto* tr = Translated(a_zh);
+		return tr ? *tr : a_en;
+	}
+
+	// the tile's name: built-in Russian and Japanese, or the translation of "星记"
+	void NameTile()
+	{
+		if (!g_api || g_app < 0 || g_api->size < offsetof(StarPhoneAPI, SetName) + sizeof(void*)) return;
+		static bool once = false;
+		if (!once) {
+			once = true;
+			g_api->SetName(g_app, "ru", "Дневник");
+			g_api->SetName(g_app, "ja", "星記");
+		}
+		if (const auto* tr = Translated("星记")) g_api->SetName(g_app, g_trCode.c_str(), tr->c_str());
+	}
+
+	// a calendar pattern from the translation ("" when there is none): {y} {m} {d} {month} filled in
+	std::string CalPattern(const char* a_key, int a_y, int a_m, int a_d, const std::string& a_month = {})
+	{
+		const auto* p = Chinese() ? nullptr : Translated(a_key);
+		if (!p) return {};
+		std::string out = *p;
+		auto        put = [&](const char* a_tag, const std::string& a_v) {
+            for (auto at = out.find(a_tag); at != std::string::npos; at = out.find(a_tag, at + a_v.size())) out.replace(at, std::strlen(a_tag), a_v);
+		};
+		put("{y}", std::to_string(a_y));
+		put("{m}", std::to_string(a_m));
+		put("{d}", std::to_string(a_d));
+		put("{month}", a_month);
+		return out;
+	}
 
 	std::string Query(const char* a_key)
 	{
@@ -139,15 +244,21 @@ namespace
 	{
 		static const char* zh[] = { "周日", "周一", "周二", "周三", "周四", "周五", "周六" };
 		static const char* en[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-		return Chinese() ? zh[a_wd % 7] : en[a_wd % 7];
+		return L(zh[a_wd % 7], en[a_wd % 7]);
+	}
+	std::string DateText(int a_y, int a_m, int a_d)  // "2330年1月1日 " / "2330-01-01 " / the translation's "@date"
+	{
+		if (auto p = CalPattern("@date", a_y, a_m, a_d); !p.empty()) return p + " ";
+		char buf[48];
+		if (Chinese()) std::snprintf(buf, sizeof(buf), "%d年%d月%d日 ", a_y, a_m, a_d);
+		else std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d ", a_y, a_m, a_d);
+		return buf;
 	}
 	std::string RealTime(std::int64_t a_ms, bool a_withTime = true)
 	{
 		const auto tm = Local(a_ms);
 		char       buf[64];
-		if (Chinese()) std::snprintf(buf, sizeof(buf), "%d年%d月%d日 ", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
-		else std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d ", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
-		std::string s = std::string(buf) + Weekday(tm.tm_wday);
+		std::string s = DateText(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday) + Weekday(tm.tm_wday);
 		if (a_withTime) {
 			std::snprintf(buf, sizeof(buf), " %02d:%02d", tm.tm_hour, tm.tm_min);
 			s += buf;
@@ -165,9 +276,15 @@ namespace
 	{
 		const int y = std::atoi(a_key.c_str()), m = std::atoi(a_key.c_str() + 5);
 		static const char* en[] = { "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+		const int mi = std::clamp(m, 1, 12);
+		if (!Chinese()) {
+			const auto* name = Translated(("@month" + std::to_string(mi)).c_str());
+			if (auto p = CalPattern("@monthtitle", y, m, 1, name ? *name : en[mi - 1]); !p.empty()) return p;
+			if (name) return *name + " " + std::to_string(y);
+		}
 		char buf[48];
 		if (Chinese()) std::snprintf(buf, sizeof(buf), "%d年%d月", y, m);
-		else std::snprintf(buf, sizeof(buf), "%s %d", en[std::clamp(m, 1, 12) - 1], y);
+		else std::snprintf(buf, sizeof(buf), "%s %d", en[mi - 1], y);
 		return buf;
 	}
 
@@ -557,11 +674,8 @@ namespace
 	{
 		if (a_ymd.size() < 10) return a_ymd;
 		const int y = std::atoi(a_ymd.c_str()), m = std::atoi(a_ymd.c_str() + 5), d = std::atoi(a_ymd.c_str() + 8);
-		char      buf[64];
-		if (Chinese()) std::snprintf(buf, sizeof(buf), "%d年%d月%d日 ", y, m, d);
-		else std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d ", y, m, d);
 		const auto idx = DayIndex(a_ymd);
-		return std::string(buf) + Weekday(int(((idx % 7) + 11) % 7));  // 1970-01-01 was a Thursday
+		return DateText(y, m, d) + Weekday(int(((idx % 7) + 11) % 7));  // 1970-01-01 was a Thursday
 	}
 	std::string GameWhen(const Entry& e)  // the in-game date and clock
 	{
@@ -1035,6 +1149,7 @@ namespace
 
 	void Show()
 	{
+		if (LangCode() != g_trCode) LoadLang(), NameTile();  // the phone's language may change without telling
 		json page;
 		switch (g_page) {
 		case Page::kHome: page = HomePage(); break;
@@ -1923,7 +2038,11 @@ namespace
 				return 1;
 			}
 			return 0;
-		case STARPHONE_EVENT_LANGUAGE: Show(); break;
+		case STARPHONE_EVENT_LANGUAGE:
+			LoadLang();
+			NameTile();
+			Show();
+			break;
 		case STARPHONE_EVENT_CAPTURE:
 			g_ed.typing = ev->value == 1 && g_page == Page::kEditor;
 			if (!ev->value) g_ed.comp.clear(), g_ed.cand.clear();
@@ -2070,10 +2189,8 @@ namespace
 		REX::INFO("StarNote registered with the phone as app {}", g_app);
 		if (g_app >= 0) {
 			LoadPrefs();
-			if (g_api->size >= offsetof(StarPhoneAPI, SetName) + sizeof(void*)) {
-				g_api->SetName(g_app, "ru", "Дневник");
-				g_api->SetName(g_app, "ja", "星記");
-			}
+			LoadLang();
+			NameTile();
 			Show();
 		}
 	}
